@@ -8,21 +8,27 @@ subtitle = "A thread safe in-memory key-value store with TTL, transactions, hist
 status = "9 stages"
 +++
 
-We're going to build an in-memory key-value store one stage at a time. It starts as a Python dict with three methods. By the end it expires keys, handles many threads, runs nested transactions, scans by prefix, reads values from the past, survives crashes with snapshots and a write-ahead log, and compacts itself so nothing grows forever. Each stage adds one requirement, and most of the interesting decisions come from how that requirement runs into what's already there. The code shows the interfaces and the parts worth looking at closely.
+A key-value store maps string keys to string values. The one we build lives inside a single process, the kind of store a service keeps for sessions, feature flags or counters.
 
-1. [A basic store](#stage-1-a-basic-store)
-2. [Keys that expire](#stage-2-keys-that-expire)
-3. [Thread safety](#stage-3-thread-safety)
-4. [Nested transactions](#stage-4-nested-transactions)
-5. [Prefix and filtered scans](#stage-5-prefix-and-filtered-scans)
-6. [Point-in-time reads](#stage-6-point-in-time-reads)
-7. [Snapshot and restore](#stage-7-snapshot-and-restore)
-8. [Write-ahead log and crash recovery](#stage-8-write-ahead-log-and-crash-recovery)
-9. [Compaction](#stage-9-compaction)
+The store we end with expires keys, handles many threads, runs nested transactions, scans by prefix, reads values from the past, survives crashes with snapshots and a write-ahead log, and compacts itself so nothing grows forever. Think of a million keys, many request threads reading and writing at once, reads that take about a microsecond, and, with the strictest setting, a promise that no acknowledged write is lost in a crash, even though each trip to the disk costs around a millisecond. It isn't trying to be a database. It holds everything in memory, it serves one process, and when two transactions write the same key, the last one to commit wins.
+
+Two facts shape everything that follows. Memory is fast but forgets everything when the process dies, and the disk remembers but is thousands of times slower. And many threads share one dict, so any work done while holding the lock is work everyone else waits for. If memory survived a crash and only one thread ever touched the store, a dict would be the whole design. Neither is true, so every stage ends up choosing when to do its work. Doing it **now**, on the call that caused it, is simple and keeps everything up to date, but the caller waits. Doing it **later**, on a future read or in the background, keeps calls fast, but something is out of date for a while and someone has to catch up. Lazy expiry, the sweeper, transactions, snapshots, the log and compaction all turn out to be this same choice.
+
+We'll follow one key, `session:alice`, the whole way through. Alice logs in, her session expires after 30 minutes, logging in on a new device runs as a transaction, and we scan all sessions, ask what hers was at noon and make sure it survives a crash. We won't cover replication, data bigger than memory or a network protocol. The end of the page says a word about each.
+
+1. [A basic store](#stage-1-a-basic-store): a dict, three methods and what a miss means.
+2. [Keys that expire](#stage-2-keys-that-expire): TTLs, lazy expiry and a heap for cleanup.
+3. [Thread safety](#stage-3-thread-safety): one lock, and a background sweeper that never holds it long.
+4. [Nested transactions](#stage-4-nested-transactions): diff layers, tombstones and per-thread state.
+5. [Prefix and filtered scans](#stage-5-prefix-and-filtered-scans): keeping keys sorted so scans don't have to sort.
+6. [Point-in-time reads](#stage-6-point-in-time-reads): version lists instead of overwrites.
+7. [Snapshot and restore](#stage-7-snapshot-and-restore): getting the store to disk without freezing it.
+8. [Write-ahead log and crash recovery](#stage-8-write-ahead-log-and-crash-recovery): losing nothing between snapshots.
+9. [Compaction](#stage-9-compaction): keeping the log and the history from growing forever.
 
 ## Stage 1 · A basic store
 
-We start with the simplest thing that works: a dict and three methods.
+Alice logs in and we store her session with `set("session:alice", "token-8f2c")`. Later requests read it with `get`, and logging out deletes it. We start with the simplest thing that works: a dict and three methods.
 
 ```python
 class KVStore:
@@ -36,9 +42,11 @@ class KVStore:
 
 That makes `delete` trivial. `del self._state[key]` already raises `KeyError` for a missing key, so there's nothing to check first. If `delete` returned `True` or `False` instead, we'd wrap the `del` in `try`/`except` rather than checking `key in self._state` first, because the check looks the key up twice.
 
+That's the whole store, and it does the job until alice walks away without logging out. Her session should go away on its own.
+
 ## Stage 2 · Keys that expire
 
-Now we want keys that expire. Think of login sessions that should disappear 30 minutes after they're created. The caller passes a `ttl` in seconds to `set`, and once that time passes the key should behave exactly like it was never set.
+Now we want keys that expire. Alice's session should disappear 30 minutes after it was created, whether or not she logs out. The caller passes a `ttl` in seconds to `set`, and once that time passes the key should behave exactly like it was never set.
 
 How do we know when a key has expired? We could store the TTL, but then we'd also need to know when the countdown started. It's simpler to store the deadline itself. So each key now maps to an `Entry` that holds the value and `expires_at = now + ttl`, and checking a key is a single comparison: it's expired once `now >= expires_at`.
 
@@ -65,7 +73,7 @@ Where does `now` come from? We pass a clock into the constructor and default it 
 
 A few rules fall out from here. Setting a key again replaces both its value and its deadline. `ttl` must be a number above zero, and we reject bools explicitly because `True` is an `int` in Python. An expired key raises `KeyError` from both `get` and `delete`, because to the caller it simply doesn't exist.
 
-The interesting part is when an expired key actually leaves memory. The laziest answer is to do nothing until someone asks for it. When `get` finds a key past its deadline, it deletes the entry right there and raises `KeyError`. That's **lazy expiry**.
+The interesting part is when an expired key actually leaves memory. The laziest answer is to do nothing until someone asks for it. When `get` finds a key past its deadline, it deletes the entry right there and raises `KeyError`. That's **lazy expiry**. It's our first answer to now or later: removing the key happens later, on the read that notices it, and until then the key just sits in memory.
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 195" role="img" aria-label="Timeline of one key. It is set at t=0 with a TTL of 5. get("a") at t=3 returns "1". At t=5 it expires but stays in memory. get("a") at t=6 deletes it and raises KeyError.">
@@ -106,9 +114,13 @@ def cleanup(self) -> int:
 
 Now cleanup costs O(k log n) for k expired keys and almost nothing when nothing is due. There's one catch, and that's what the `if` is for. A heap can't remove an arbitrary item, so when a key is overwritten its old pair stays behind, and the same happens when a key is deleted. When one of those stale pairs comes off the heap, the dict either doesn't have the key anymore or has it with a different deadline, so we skip it.
 
+Look at what we did with those stale pairs. We didn't remove them from the heap when the key changed, we skipped them later when they came off. That's lazy expiry again, applied to the heap itself, and it shows up whenever a structure can't cheaply delete from the middle. It shows up in the next two systems as well: the [LRU cache](@/systems/lru-cache.md#stage-2-entries-that-expire) expires entries the same way, and the [rate limiter](@/systems/rate-limiter.md#stage-1-the-token-bucket) adds tokens lazily instead of on a timer.
+
+So far one thread does everything. A real service has many.
+
 ## Stage 3 · Thread safety
 
-Now lots of threads use the store at the same time. Two threads changing the dict at once can corrupt it, and we also want a background thread running `cleanup` on a timer without making everyone else wait. When we're done with the store, `close` should stop that thread promptly.
+Now lots of threads use the store at the same time, some reading `session:alice` while others write sessions of their own. Two threads changing the dict at once can corrupt it, and we also want a background thread running `cleanup` on a timer without making everyone else wait. When we're done with the store, `close` should stop that thread promptly.
 
 The simplest correct design is one lock around everything. Each method takes the lock, does its work and releases it, so only one thread touches the dict at a time. We put this in a subclass that wraps each method, which means the logic from the first two stages doesn't change at all:
 
@@ -165,11 +177,15 @@ Now the sweep itself. The sweeper could call `cleanup` under the lock, but if ma
 
 Each round holds the lock for just 20 keys, so callers barely notice it. The sweep doesn't remove every expired key, but it doesn't need to. Lazy expiry already hides expired keys from readers, and the quarter rule keeps the share of expired keys sitting in memory roughly bounded. The stop event is checked between rounds, so `close` never waits long either.
 
+This is now or later in its most useful form: do a little now, often, instead of a lot at once. Sampling also gives us an approximate answer instead of an exact one, which turns out to be one of the best trades in systems. The [LRU cache](@/systems/lru-cache.md#stage-3-many-threads) meets it again when Redis evicts by sampling five keys.
+
 Picking a random key needs a little support in Python, because a dict can't hand out a random key without walking it. So we keep the keys that have a TTL in a list, plus a dict from each key to its position in that list. A random pick is `random.choice` on the list. Removing a key swaps it with the last element and pops, so both are O(1).
+
+Each call is now safe on its own. But some changes span several calls.
 
 ## Stage 4 · Nested transactions
 
-A transaction groups writes so they all happen or none of them do. `begin` starts one, `commit` keeps its writes and `rollback` throws them away. Transactions can nest, so you can call `begin` again inside one, and while a transaction is open `get` sees its writes even though they aren't committed yet. Here's a trace that shows all of it:
+When alice logs in on a new device, we want to write her new session and delete her old one together. If something fails halfway, she shouldn't end up logged in twice or not at all. A transaction groups writes so they all happen or none of them do. `begin` starts one, `commit` keeps its writes and `rollback` throws them away. Transactions can nest, so you can call `begin` again inside one, and while a transaction is open `get` sees its writes even though they aren't committed yet. Here's a trace that shows all of it:
 
 ```
 set("a", "1")
@@ -192,7 +208,7 @@ The simplest is a **full copy**. `begin` copies the whole store and writes go to
 
 An **undo log** makes `begin` free. Writes go straight into the store, and before each one we note the value it replaced. `rollback` walks those notes backwards and puts the old values back. The trouble is that uncommitted values sit in the shared store the whole time, so other threads can read writes that might still be rolled back.
 
-**Diff layers** avoid both problems. Each transaction keeps its changes in its own small dict, and the store isn't touched until the very end.
+**Diff layers** avoid both problems. Each transaction keeps its changes in its own small dict, and the store isn't touched until the very end. In now-or-later terms, the undo log applies writes now and pays later if there's a rollback, while diff layers hold writes back and apply them later, all at once, on commit.
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 225" role="img" aria-label="Three ways to represent nested transactions, each shown right after the inner delete in the example. Full copy keeps a full copy of the state per transaction. Undo log keeps one state plus the old value of each key per transaction. Diff layers keep the base plus one dict of changes per transaction.">
@@ -359,6 +375,10 @@ class TxnKVStore(ThreadSafeKVStore):
 
 One thing is still open. If two threads commit writes to the same key, the last commit wins. Catching that conflict takes optimistic concurrency control: a transaction remembers the version of every key it read and refuses to commit if any of them changed in the meantime. We'll leave that out here.
 
+Tombstones will keep coming back. Whenever a delete has to be remembered rather than done, because something might still need the old value, we write a marker instead. Stage 6 writes tombstones into version lists, stage 8 writes deletes into the log, and stage 9 is where we finally get to throw them away.
+
+Next, reading many keys at once.
+
 ## Stage 5 · Prefix and filtered scans
 
 Say keys are named like `session:alice` and `session:bob`, and we want every session. A scan returns the keys that start with a prefix, in sorted order. It can filter on the value with `where`, cap the results with `limit` and resume from the previous page with `start_after`. Expired keys are skipped, and inside a transaction a scan sees the transaction's writes like any other read.
@@ -399,9 +419,13 @@ Expired keys are skipped but not deleted during the walk, because deleting from 
 
 Isn't inserting into a list O(n)? It is, because everything after the new key shifts over by one. In practice that shift is a single fast memory move, and it stays quick well into millions of keys. If it ever became a problem, a skip list or a B-tree would make inserts O(log n), at the cost of a lot more code.
 
+This is now or later pointing the other way. Expiry moved work out of the write path, and here we move work into it, paying a little on every `set` so every scan is cheap. Which side wins depends on which operation happens more often and which one somebody is waiting on.
+
 Inside a transaction the scan also has to include keys from the layers. Layers are small, so we sort their keys and walk them alongside the base layer's sorted list, the way the merge step of merge sort walks two sorted lists. When both have a key the layer wins, and a tombstone hides it.
 
 While the walk runs we hold the lock, so a scan sees the store at a single moment. That's a problem for a scan over millions of keys, because writers wait the whole time. Paging fixes it: each page takes the lock separately. The trade-off is that a later page can include writes made after an earlier page was returned.
+
+A scan answers what's in the store now. Sometimes we want to know what was in it before.
 
 ## Stage 6 · Point-in-time reads
 
@@ -446,6 +470,8 @@ def get(self, key, at=None):
 
 Notice that `get` no longer deletes anything. Lazy expiry used to throw an expired key away, but now its history still matters to reads in the past. Removing old versions becomes compaction's job in stage 9.
 
+A version list is a log of every write to one key. Keep that picture in mind, because stage 8 builds the same thing for the whole store.
+
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 160" role="img" aria-label="Version list of key a with versions at t=1, 4, 7 and 9. The version at t=7 is a tombstone. A read at t=5 bisects to the version at t=4 and returns 2.">
 <defs><marker id="kvD" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
@@ -482,9 +508,11 @@ What about transactions? Every write in a commit gets the same timestamp. That w
 
 And we can't keep every version forever, or memory grows without limit. So we keep history for a fixed window, say an hour, and a read further back than that raises an error. Stage 9 cleans up the old versions.
 
+Everything so far still lives only in memory. If the process dies, alice's session dies with it.
+
 ## Stage 7 · Snapshot and restore
 
-Everything so far disappears when the process exits. A snapshot writes the store to a file, and restore reads it back:
+Everything so far disappears when the process exits, alice's session included. A snapshot writes the store to a file, and restore reads it back:
 
 ```python
 def snapshot(self, path: str) -> None: ...
@@ -494,6 +522,8 @@ def restore(self, path: str) -> None: ...
 What goes in a snapshot? The latest committed value and deadline of every live key, plus the sequence number of the last write it includes. That number matters in stage 8. We leave out history and open transactions. The format is JSON lines, with a header that holds a format version and that sequence number. A production format would also add a checksum so restore can reject a damaged file. Pickle would be less code, but loading a pickle can run arbitrary code, so a corrupted or tampered snapshot would become a security hole.
 
 How do we take a snapshot without freezing the store? Writing a million entries to disk takes a while, and we can't hold the lock that long. So we hold it just long enough to make a shallow copy of the dict, which only copies references and is fast. Then we release the lock and write the copy at our own pace. Redis goes a step further and forks the process. The child writes out a frozen view of memory while the parent keeps serving, and the operating system copies a memory page only when the parent changes it.
+
+It's the sweeper's move again: hold the lock only for the cheap part. Copying references is the work that has to happen now, and writing to disk is the work that can happen later.
 
 What if we crash halfway through writing? If we were writing over the old snapshot, we'd be left with a file that's half old and half new, and no good snapshot at all. So we never write over it:
 
@@ -543,9 +573,11 @@ def restore(self, path):
 
 All the slow reading and parsing happens before we take the lock, so the store keeps serving the old state until the single swap at the end. With stage 6 in place each restored key simply starts with a history of one version. Deadlines are stored as wall clock times, which is the other reason we switched to `time.time`. A session with ten seconds left that spends a minute on disk comes back already expired, which is exactly right.
 
+A snapshot is only as fresh as the last time we took one.
+
 ## Stage 8 · Write-ahead log and crash recovery
 
-Say we snapshot every five minutes. A crash can still lose up to five minutes of writes. A **write-ahead log** closes that gap. Before a write changes anything in memory, we append a record of it to a log file. After a crash we load the last snapshot and replay the log on top of it, and every write that made it into the log comes back.
+Say we snapshot every five minutes. A crash can still lose up to five minutes of writes, so if alice logged in four minutes after the last snapshot, a crash logs her out. A **write-ahead log** closes that gap. Before a write changes anything in memory, we append a record of it to a log file. After a crash we load the last snapshot and replay the log on top of it, and every write that made it into the log comes back.
 
 ```python
 class DurableKVStore(TxnKVStore):
@@ -617,13 +649,15 @@ def read_log(f):
 
 The header is two 4-byte unsigned integers in big-endian order, which is what `">II"` means to `struct`. `read_log` stops at the first record it can't fully trust and returns `good_end`, the byte offset just after the last good record. Recovery calls `f.truncate(good_end)` so the next append starts on a clean boundary, then replays every record whose `seq` is above the snapshot's.
 
-Transactions get logged as one record when the outermost commit happens, something like `{"seq": 42, "ops": [["set", "a", "2", null], ["delete", "b"]]}`. That way recovery replays a whole transaction or none of it, and a rolled back transaction never reaches the log at all. Expiry doesn't need logging either. A replayed `set` brings back the same absolute deadline, so the key expires at the same moment it would have anyway.
+Transactions get logged as one record when the outermost commit happens, something like `{"seq": 42, "ops": [["set", "a", "2", null], ["delete", "b"]]}`. That way recovery replays a whole transaction or none of it, and a rolled back transaction never reaches the log at all. The log is stage 6's version list turned sideways: instead of one list per key, it's one list for the whole store, in the order the writes happened. Expiry doesn't need logging either. A replayed `set` brings back the same absolute deadline, so the key expires at the same moment it would have anyway.
 
 When does a record actually reach the disk? Writing to a file only hands the bytes to the operating system, which keeps them in memory for a while. `fsync` forces them onto the disk, and it's slow, so we let the user choose how often it happens. `always` fsyncs before acknowledging each write and never loses an acknowledged write. `batch` fsyncs every few milliseconds and can lose that window. `never` leaves it to the operating system and can lose several seconds.
 
-`always` sounds expensive with many threads writing, but it doesn't have to be. With **group commit**, threads append their records and then one of them runs a single fsync that covers every record appended since the last one, while the others wait for it. One fsync acknowledges many writes.
+`always` sounds expensive with many threads writing, but it doesn't have to be. With **group commit**, threads append their records and then one of them runs a single fsync that covers every record appended since the last one, while the others wait for it. One fsync acknowledges many writes. It's the sweeper's idea seen from the other side. There we split one long job into many short ones so nobody waits long. Here we merge many short fsyncs into one so the disk isn't asked a thousand times.
 
 Finally, the log can't grow forever. After each snapshot we start a new log file. The older files only contain records the snapshot already has, so we delete them.
+
+Snapshots and the log make the store durable, but they leave two things growing.
 
 ## Stage 9 · Compaction
 
@@ -653,4 +687,60 @@ The same `bisect_right` from stage 6 finds the boundary, and `versions[i - 1:]` 
 
 Compaction runs in the background and works in small batches, so it never holds the lock for long.
 
-Redis compacts its log differently, with what it calls an **AOF rewrite**. It writes a brand new log holding the shortest list of commands that rebuilds the current data. Writes that arrive while it works go to the old log and to a buffer in memory. When the new log is ready, the buffer is appended to it and the new log replaces the old one in a single atomic rename. Stores that keep their data on disk as logs, like Bitcask and LSM trees, compact on the same idea: merge old files and keep only the latest version of each key.
+Redis compacts its log differently, with what it calls an **AOF rewrite**. It writes a brand new log holding the shortest list of commands that rebuilds the current data. Writes that arrive while it works go to the old log and to a buffer in memory. When the new log is ready, the buffer is appended to it and the new log replaces the old one in a single atomic rename. That buffer is the diff layer from stage 4 in a new role. Writes go to the side while the base is rebuilt, and get merged in at the end in one atomic step. Stores that keep their data on disk as logs, like Bitcask and LSM trees, compact on the same idea: merge old files and keep only the latest version of each key. Merging sorted files is the same walk as stage 5's merge of a transaction's layers with the base.
+
+## The whole design
+
+Put together, each thread keeps its own transaction layers, the store holds version lists and a sorted key list under one lock, and work in the background keeps it healthy:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 236" role="img" aria-label="Threads, each with their own transaction layers, commit into the store. The store holds version lists, sorted keys and the keys with a TTL under one lock. A sweeper thread samples keys, writes are appended to the write-ahead log, and snapshots copy the store and write it to disk.">
+<defs><marker id="kw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
+<rect x="0" y="96" width="120" height="50" class="node"/><text x="60" y="116" class="dmono" text-anchor="middle">threads</text><text x="60" y="134" class="nline sm" text-anchor="middle">own txn layers</text>
+<rect x="190" y="60" width="220" height="122" class="node store"/>
+<text x="300" y="84" class="ntitle sm" text-anchor="middle">store · one RLock</text>
+<rect x="206" y="98" width="188" height="20" class="node design"/><text x="300" y="112" class="nline sm" text-anchor="middle">key → version list</text>
+<rect x="206" y="124" width="188" height="20" class="node design"/><text x="300" y="138" class="nline sm" text-anchor="middle">sorted keys</text>
+<rect x="206" y="150" width="188" height="20" class="node design"/><text x="300" y="164" class="nline sm" text-anchor="middle">keys with a TTL</text>
+<line x1="122" y1="121" x2="186" y2="121" class="dedge" marker-end="url(#kw)"/>
+<text x="154" y="113" class="elab" text-anchor="middle">commit</text>
+<rect x="476" y="14" width="156" height="36" class="node design"/><text x="554" y="37" class="dmono" text-anchor="middle">sweeper thread</text>
+<line x1="474" y1="40" x2="414" y2="72" class="dedge dash" marker-end="url(#kw)"/>
+<text x="436" y="44" class="elab" text-anchor="end">samples 20 keys</text>
+<rect x="476" y="104" width="156" height="36" class="node"/><text x="554" y="127" class="dmono" text-anchor="middle">write-ahead log</text>
+<line x1="412" y1="122" x2="472" y2="122" class="dedge" marker-end="url(#kw)"/>
+<text x="442" y="114" class="elab" text-anchor="middle">append</text>
+<rect x="476" y="188" width="156" height="36" class="node"/><text x="554" y="211" class="dmono" text-anchor="middle">snapshot</text>
+<line x1="412" y1="170" x2="472" y2="200" class="dedge" marker-end="url(#kw)"/>
+<text x="424" y="212" class="elab" text-anchor="end">copy, then write</text>
+</svg>
+<figcaption>The whole store. Uncommitted writes stay in each thread&#39;s layers, committed ones go to the store and the log, and the sweeper, snapshots and compaction run in the background with short lock holds.</figcaption>
+</figure>
+
+Almost every decision along the way was about when to do the work:
+
+| Work | When | What it buys | What it costs |
+|---|---|---|---|
+| Removing expired keys | on read, plus a sampled sweep | no timer per key, short lock holds | expired keys sit in memory a while |
+| Transaction writes | held in a layer until commit | free rollback, nobody sees uncommitted data | reads walk the layers |
+| Keeping keys sorted | at every write | scans in O(log n + k) | each new key shifts the list |
+| Old values | kept at write, pruned later | reads in the past | memory until compaction |
+| Snapshot | copy now, write later | the lock is held only for the copy | writes after the copy wait for the next one |
+| Durability | log append now, fsync by policy | no acknowledged write lost | writes wait for the disk, eased by group commit |
+| Log and history cleanup | later, in batches | both stay bounded | background work and disk I/O |
+
+Each row keeps the caller's path short and pushes the rest to a moment when nobody is waiting, with one exception. Sorted keys move work onto writes, because scans are what someone is waiting on. Which side to pick always comes down to who is waiting, and for how long.
+
+## What we left out
+
+When two transactions write the same key, the last commit wins. Catching that conflict takes optimistic concurrency, as stage 4 sketched. Keeping a second copy of the store on another machine is replication, and the log from stage 8 gets us most of the way there, since a replica can replay the same records in the same order. Data bigger than memory needs the data itself to live on disk, which is what Bitcask and LSM trees do. And a store other processes can talk to needs a network protocol, like Redis's RESP.
+
+## Further reading
+
+- [EXPIRE](https://redis.io/docs/latest/commands/expire/), Redis docs. How Redis expires keys, including the sampling sweep from stage 3.
+- [Persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/), Redis docs. Snapshots by forking, the append-only file and its rewrite.
+- [Files are hard](https://danluu.com/file-consistency/), Dan Luu. Why fsync and rename are much harder to get right than they look.
+- [Write-Ahead Logging](https://www.postgresql.org/docs/current/wal-intro.html), PostgreSQL docs. The idea from stage 8 in a real database, in one page.
+- [Bitcask](https://riak.com/assets/bitcask-intro.pdf), Sheehy and Smith. A key-value store that is just a log on disk with a hash table in memory, compacted by merging.
+- [How Postgres makes transactions atomic](https://brandur.org/postgres-atomicity), Brandur. Versions and visibility in a real database.
+- [Designing Data-Intensive Applications](https://dataintensive.net/), Kleppmann. Chapter 3 covers logs, LSM trees and B-trees.

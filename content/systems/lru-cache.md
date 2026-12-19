@@ -10,15 +10,21 @@ status = "5 stages"
 
 A cache keeps a small amount of data close at hand so we don't have to fetch it from somewhere slow. It can't keep everything, so when it's full it has to decide what to throw away. The classic answer is to throw away whatever was used least recently, on the bet that what we used recently we'll use again soon. That's an LRU cache.
 
-We'll build one in five stages. It starts as the textbook version with O(1) reads and writes. Then entries get a TTL, many threads share it, the eviction rule becomes pluggable so we can swap in LFU, and finally it sits in front of a slow database and has to stay in sync with it.
+The one we end with sits in front of the product database of an online store, inside each app server's memory. The catalog has 10 million products, but a few hundred thousand of them get almost all the views, so a cache of 100,000 entries per server can answer most reads in microseconds instead of the database's few milliseconds. Many threads share it, entries expire so prices don't go stale for long, the eviction rule can switch from LRU to LFU, and a burst of misses on one popular product never turns into a burst of queries. It doesn't have to evict the exact least recently used entry every time. Close is fine, as long as the cache stays fast and never keeps serving a value the database has replaced.
 
-1. [An O(1) LRU cache](#stage-1-an-o-1-lru-cache)
-2. [Entries that expire](#stage-2-entries-that-expire)
-3. [Many threads](#stage-3-many-threads)
-4. [Pluggable eviction and LFU](#stage-4-pluggable-eviction-and-lfu)
-5. [In front of a database](#stage-5-in-front-of-a-database)
+Two facts shape everything that follows. Memory is small next to the data, so the cache always has to pick something to throw away, and every pick is a bet about the future. And the bookkeeping behind that bet isn't free. To know which entry was used least recently, every `get` has to record that it happened, so every read is also a write. If memory were unlimited, a cache would just be a dict. It isn't, so every stage chooses how much to pay for the bookkeeping. **Exact** bookkeeping always evicts precisely the entry its rule picks, but it costs memory, locks and work on every read. **Approximate** bookkeeping evicts an entry that's nearly as good for a fraction of the cost. We'll start exact, and by the end we'll see why almost every real cache settles for approximate.
+
+We'll follow one product, `product:7`, the whole way through. It's on the home page, so it's read thousands of times a second. We won't cover caches spread across many machines, like a Memcached or Redis cluster. The [rate limiter](@/systems/rate-limiter.md#stage-5-a-million-requests-a-second) covers the sharding problems those bring, and the end of the page says a word about the rest.
+
+1. [An O(1) LRU cache](#stage-1-an-o-1-lru-cache): exact LRU with a dict and a doubly linked list.
+2. [Entries that expire](#stage-2-entries-that-expire): TTLs, and how eviction cleans up after them.
+3. [Many threads](#stage-3-many-threads): why every read is a write, and shards.
+4. [Pluggable eviction and LFU](#stage-4-pluggable-eviction-and-lfu): surviving a scan that touches everything once.
+5. [In front of a database](#stage-5-in-front-of-a-database): writes, stampedes and a subtle race.
 
 ## Stage 1 · An O(1) LRU cache
+
+Each app server can keep 100,000 products in memory. When `product:7` is read, the cache should find it instantly and note that it was just used. When a product that isn't cached comes in and the cache is full, the product that has gone longest without a read has to make room.
 
 The cache has a fixed capacity and two operations. `get` returns a value and counts as a use. `put` inserts or updates a value, and if the cache is full it first evicts the least recently used entry. Both should be O(1).
 
@@ -130,9 +136,11 @@ A miss raises `KeyError` for the same reason as in the [KV store](@/systems/kv-s
 
 Python can actually do all of this in a few lines. `collections.OrderedDict` keeps keys in order and has `move_to_end` and `popitem(last=False)`, and under the hood it's the same dict plus doubly linked list. It's worth building the list by hand once though, because the idea is the whole point, and stage 4 reuses it when the eviction rule changes.
 
+This is the exact end of the trade-off. Every entry pays for two pointers, and every `get` rewires four of them. That's cheap for one thread, and it starts to matter as soon as there are more. First, though, entries need a way to go stale.
+
 ## Stage 2 · Entries that expire
 
-Now each entry can have a TTL, like sessions or API responses that go stale after a while. `put` takes an optional `ttl` in seconds, and an expired entry behaves as if it was never cached.
+The price of `product:7` changes now and then, and we'd rather show a price that's at most a minute old than look it up on every read. So each entry can now have a TTL. `put` takes an optional `ttl` in seconds, and an expired entry behaves as if it was never cached.
 
 We handle this the same way as in [stage 2 of the KV store](@/systems/kv-store.md#stage-2-keys-that-expire). Each node stores an absolute deadline `expires_at = now + ttl`, the clock is passed in and defaults to `time.monotonic`, and `get` checks the deadline. If the entry has expired, `get` unlinks the node, deletes the key and raises `KeyError`. That's lazy expiry.
 
@@ -154,9 +162,11 @@ In the KV store lazy expiry had a hole: a key nobody reads again stays in memory
 
 It isn't perfect. An entry that was used a moment before it expired starts near the front and takes a while to drift back, and while it does it holds a slot a live entry could have used. If those wasted slots matter, the background sweep from the KV store, which samples random entries that have a TTL and deletes the expired ones, works here unchanged.
 
+This is the first time we take the approximate side. Exact expiry would remove every entry the moment its deadline passed, which needs a timer or a sweep. Instead we let expired entries linger and count on eviction to find them, and the price is a few wasted slots for a while. Next, many threads want `product:7` at once.
+
 ## Stage 3 · Many threads
 
-Now many threads share the cache. The first instinct might be that `get` is a read, so maybe readers can share a lock. But `get` moves a node to the front of the list, which rewires four pointers. Two threads doing that at once can tangle the list for good. In an LRU cache every operation is a write.
+Thousands of requests a second read `product:7`, and they arrive on many threads at once. The first instinct might be that `get` is a read, so maybe readers can share a lock. But `get` moves a node to the front of the list, which rewires four pointers. Two threads doing that at once can tangle the list for good. In an LRU cache every operation is a write.
 
 So the starting point is one lock around everything, with the same wrapper pattern as the [KV store](@/systems/kv-store.md#stage-3-thread-safety). Each method takes the lock, calls the parent and releases it:
 
@@ -220,15 +230,19 @@ class ShardedLRUCache:
         self._shard(key).put(key, value, ttl)
 ```
 
-What do we give up? Eviction is now per shard. When a shard fills up it evicts its own least recently used entry, which might be far more recent than the oldest entry in some other shard. So the cache as a whole is only approximately LRU. With a hash that spreads keys evenly that's rarely a problem, and it's the trade almost every production cache makes.
+What do we give up? Eviction is now per shard. When a shard fills up it evicts its own least recently used entry, which might be far more recent than the oldest entry in some other shard. So the cache as a whole is only approximately LRU. With a hash that spreads keys evenly that's rarely a problem, and it's the trade almost every production cache makes. We bought threads that don't wait on each other, and paid with an LRU that's only approximately right.
 
 One honest note for Python. In CPython the global interpreter lock already lets only one thread run Python code at a time, so sharding cuts the time spent waiting for locks but doesn't make the cache run in parallel. In free-threaded Python, or in Go or Java, the shards really do run side by side. We need the locks either way, because the interpreter can switch threads in the middle of `_unlink`.
 
 Redis takes the approximation even further. It doesn't keep a linked list at all. Each key stores the time it was last used, and when memory is full Redis samples five random keys and evicts the one used longest ago. That costs a few bytes per key instead of two pointers, and in practice it comes very close to true LRU.
 
+Notice that this is the same trick as the [KV store's sweeper](@/systems/kv-store.md#stage-3-thread-safety), which finds expired keys by checking 20 random ones. Instead of keeping an exact structure up to date on every operation, look at a few random keys when a decision is needed and act on what you find. Sampling is how an exact structure becomes an approximate one that costs almost nothing. And sharding by `hash(key) % 16` comes back in the [rate limiter](@/systems/rate-limiter.md#stage-3-many-threads), where buckets hash to a fixed set of locks and later to a fixed set of Redis slots.
+
+So far the rule has always been LRU. It isn't always the right rule.
+
 ## Stage 4 · Pluggable eviction and LFU
 
-LRU isn't always the right bet. Picture a cache in front of a product catalog. A handful of products are viewed all day, and then a nightly job reads every product once. Under LRU that one scan pushes everything out, including the popular products, because each scanned product was just used. What we really want to keep is what gets used often, not what was used last. That's **LFU**, least frequently used.
+LRU isn't always the right bet. Every night a job reads all 10 million products once to rebuild the search index. Under LRU that one scan pushes everything out of the cache, `product:7` included, because each scanned product was just used. The morning starts with a cache full of products nobody wants. What we really want to keep is what gets used often, not what was used last. That's **LFU**, least frequently used.
 
 Rather than hard-coding one rule, we pull eviction out into a policy object. The cache keeps a plain dict of keys to values and tells the policy about everything that happens to a key. When it needs room, it asks the policy which key to evict:
 
@@ -265,6 +279,8 @@ So how do we make LFU O(1)? The obvious version keeps a count per key and evicts
 
 Here's how each event plays out. A new key has been used once, so it goes into bucket 1 and `min_freq` becomes 1. An access moves the key from bucket f to bucket f + 1. If that leaves bucket f empty and f was `min_freq`, then `min_freq` becomes f + 1, because the key we just moved is sitting there. Eviction takes the first key in bucket `min_freq`. Each bucket keeps its keys in the order they arrived, so among keys used equally often we evict the least recently used one.
 
+If this looks familiar, it's stage 1 again. There a dict found each key and a linked list kept the keys in order of use. Here a dict finds each key's count and an ordered collection per count keeps its keys in order of arrival. LFU is a stack of small LRU lists, one per count, and eviction takes from the bottom one.
+
 Every event touches one or two buckets, so all of them are O(1). Each bucket is an `OrderedDict` used as an ordered set, which gives us the arrival order for free:
 
 ```python
@@ -295,9 +311,13 @@ There's one edge case. If a key is deleted or expires and that empties the bucke
 
 LFU has a weakness of its own. Counts only ever go up, so a key that was hugely popular last week can sit in the cache forever with a count nothing new can catch. Real implementations add aging: every so often they halve all the counts so old popularity fades. Caffeine, the Java caching library, goes further with W-TinyLFU. It estimates counts in a small probabilistic sketch instead of keeping exact ones, and a new key only gets into the cache if it has been used more often than the entry it would push out.
 
+Both fixes move LFU toward the approximate side. Halving the counts throws away exact history on purpose, and a sketch trades exact counts for a few bytes per key. Redis's LFU mode makes the same trade with an 8-bit counter per key that grows logarithmically, so it takes about a million hits to fill, and that decays while the key goes unused. Exact counts turn out to be both expensive and slightly wrong, because popularity changes and an exact count remembers too much.
+
+Up to here the cache has been the only copy of the data. In real life it never is.
+
 ## Stage 5 · In front of a database
 
-So far the cache is the only place the data lives. In practice a cache sits in front of something slow like a database, and its job is to answer most reads without going there. Two things change. A miss should fetch the value from the database instead of failing, and a write has to reach the database too.
+So far the cache is the only place the data lives. In practice a cache sits in front of something slow like a database, and for us that's where the real price of `product:7` lives, and its job is to answer most reads without going there. Two things change. A miss should fetch the value from the database instead of failing, and a write has to reach the database too.
 
 ```python
 class ReadThroughCache:
@@ -342,6 +362,100 @@ The fix is to let only one of them do the load. We keep a dict of keys being loa
 
 Notice that nobody holds the cache's lock while the database query runs. The query can take milliseconds, and holding a shard's lock that long would stall every other key in the shard. The lock is taken only to check the cache and later to insert the result.
 
+A stampede is the [rate limiter's](@/systems/rate-limiter.md#stage-5-a-million-requests-a-second) hot key in a different coat: everyone on one key at one moment. The rate limiter's other cure works here too. Entries that were cached at the same moment with the same TTL also expire at the same moment, so we add a little random jitter to each TTL, the same way [retries add jitter](@/systems/rate-limiter.md#stage-8-retries-with-backoff) to their waits so they don't arrive together.
+
 There's one more race, and it's a subtle one. Thread A misses on `product:7` and starts loading. It reads the old price from the database, but before it puts it in the cache, thread B calls `put` with a new price, which updates the database and then the cache. Now A finishes and puts the old price it read into the cache, right over B's new one. The cache disagrees with the database until the entry expires.
 
 The fix is a version number per key. `put` bumps the key's version. A load notes the version before it reads from the database and only caches its result if the version is still the same afterwards. If a write happened in the meantime, the load returns its value without caching it, and the next read loads the fresh one.
+
+Here's the load with both fixes, and the `put` that goes with it:
+
+```python
+    def _load(self, key):
+        with self._mu:
+            fut = self._inflight.get(key)
+            leader = fut is None
+            if leader:
+                fut = self._inflight[key] = Future()
+                version = self._versions.get(key, 0)
+        if not leader:
+            return fut.result()        # wait for the leader's load
+        try:
+            value = self._store.get(key)   # no lock held here
+            with self._mu:
+                if self._versions.get(key, 0) == version:
+                    self._cache.put(key, value, self._ttl)
+            fut.set_result(value)
+            return value
+        except Exception as e:
+            fut.set_exception(e)       # waiters get the error too
+            raise
+        finally:
+            with self._mu:
+                del self._inflight[key]
+
+    def put(self, key, value, ttl=None):
+        self._store.put(key, value)    # the database first
+        with self._mu:
+            self._versions[key] = self._versions.get(key, 0) + 1
+            self._cache.put(key, value, ttl)
+```
+
+`_mu` is a small lock that guards only the in-flight dict and the version numbers, and it's never held during the database call. The first thread to miss becomes the leader. It creates the `Future` and notes the key's version. Every other thread that misses finds the future and blocks on `result()`. The leader reads the database with no lock held, caches the value only if the version hasn't moved, and completes the future either way, so the waiters get the value even when it isn't cached. If the load fails, `set_exception` hands the same error to every waiter. They asked at the same moment, so they share the outcome. The `finally` removes the key from the in-flight dict, so the next miss starts a fresh load.
+
+Two things are simplified here. `_mu` is one lock for every key, which a busy service would stripe like the shards. And `_versions` keeps a counter for every key ever written. A real implementation only needs a version while a load for that key is in flight, so it can store it in the in-flight entry instead.
+
+The version check is optimistic concurrency, the same idea the [KV store](@/systems/kv-store.md#stage-4-nested-transactions) points to for conflicting transactions: remember what you started from, and refuse to write if it moved. Facebook's memcache solves both of this stage's problems with one mechanism, called **leases**. A miss hands out a lease token, and only the holder of the token may fill the entry. Other readers that miss while the lease is out wait briefly instead of going to the database, and a write in the meantime invalidates the token, so a stale fill is rejected.
+
+## The whole design
+
+Put together, every thread hashes its key to a shard, each shard has its own lock and eviction policy, and misses funnel through single-flight to the database:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 214" role="img" aria-label="Threads hash each key to one of the shards. Each shard has its own lock, eviction policy and dict. A miss goes to the in-flight loads, which send one query per key to the database.">
+<defs><marker id="lw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
+<rect x="0" y="84" width="90" height="46" class="node"/><text x="45" y="111" class="dmono" text-anchor="middle">threads</text>
+<rect x="116" y="88" width="104" height="38" class="node design"/><text x="168" y="111" class="dmono" text-anchor="middle">hash % 16</text>
+<line x1="92" y1="107" x2="112" y2="107" class="dedge" marker-end="url(#lw)"/>
+<line x1="222" y1="100" x2="246" y2="44" class="dedge" marker-end="url(#lw)"/>
+<line x1="222" y1="107" x2="246" y2="107" class="dedge" marker-end="url(#lw)"/>
+<line x1="222" y1="114" x2="246" y2="170" class="dedge" marker-end="url(#lw)"/>
+<rect x="250" y="16" width="150" height="46" class="node store"/><text x="325" y="36" class="ntitle sm" text-anchor="middle">shard 0</text><text x="325" y="53" class="nline sm" text-anchor="middle">lock · policy · dict</text>
+<rect x="250" y="84" width="150" height="46" class="node store"/><text x="325" y="104" class="ntitle sm" text-anchor="middle">shard 1</text><text x="325" y="121" class="nline sm" text-anchor="middle">lock · policy · dict</text>
+<rect x="250" y="152" width="150" height="46" class="node store"/><text x="325" y="172" class="ntitle sm" text-anchor="middle">shard 2</text><text x="325" y="189" class="nline sm" text-anchor="middle">lock · policy · dict</text>
+<rect x="468" y="20" width="160" height="40" class="node design"/><text x="548" y="44" class="dmono" text-anchor="middle">in-flight loads</text>
+<line x1="402" y1="102" x2="464" y2="52" class="dedge dash" marker-end="url(#lw)"/>
+<text x="436" y="66" class="elab" text-anchor="end">miss</text>
+<path d="M488.0,128 L488.0,184 A60.0,8 0 0 0 608.0,184 L608.0,128" class="shape"/><ellipse cx="548" cy="128" rx="60.0" ry="8" class="shape"/><text x="548" y="166.0" class="dmono" text-anchor="middle">database</text>
+<line x1="548" y1="62" x2="548" y2="116" class="dedge" marker-end="url(#lw)"/>
+<text x="540" y="96" class="elab" text-anchor="end">one query per key</text>
+</svg>
+<figcaption>The whole cache. A hit stays inside one shard. A miss joins the in-flight load for its key, so the database sees one query however many threads missed. A put writes the database first, then the shard.</figcaption>
+</figure>
+
+Every decision along the way was a choice between exact and approximate bookkeeping:
+
+| Decision | Bookkeeping | What it buys | What it costs |
+|---|---|---|---|
+| Dict plus doubly linked list | exact LRU | O(1) get and put | two pointers per entry, every get is a write |
+| Lazy expiry, eviction cleans up | approximate | no timer or sweep | expired entries hold slots for a while |
+| Shards with their own locks | approximate LRU | threads on different keys don't wait | eviction is per shard, not global |
+| Sampling instead of a list (Redis) | approximate LRU | a few bytes per key | evicts a nearly oldest key |
+| LFU with count buckets | exact counts | survives a full scan | old favourites never leave |
+| Aging or a sketch | approximate counts | popularity can fade, tiny memory | counts are estimates |
+| Single-flight and a version check | exact where it matters | one query per burst, no stale overwrite | a racing load isn't cached |
+
+The pattern is the same one the rate limiter found. Spend exactness only where being wrong would hurt, which here means the value we serve, and accept approximate bookkeeping everywhere else in exchange for speed and memory.
+
+## What we left out
+
+A cache shared by many servers, like Memcached or a Redis cluster, has to be split across machines, which brings consistent hashing and hot keys. Caching misses, so a flood of requests for a product that doesn't exist doesn't reach the database every time, is called negative caching. Other services that write to the database behind the cache's back need invalidation, often by streaming the database's change log to the cache. And real caches usually budget bytes rather than entries, since one cached page can be a thousand times bigger than another.
+
+## Further reading
+
+- [An O(1) algorithm for implementing the LFU cache eviction scheme](http://dhruvbird.com/lfu.pdf), Shah, Mitra and Matani. The count-bucket structure from stage 4, in six pages.
+- [TinyLFU: A Highly Efficient Cache Admission Policy](https://arxiv.org/abs/1512.00727), Einziger, Friedman and Manes. The sketch and admission idea behind W-TinyLFU.
+- [Caffeine: Efficiency](https://github.com/ben-manes/caffeine/wiki/Efficiency). Hit rates for LRU, LFU and W-TinyLFU on real traces, including scans.
+- [Key eviction](https://redis.io/docs/latest/develop/reference/eviction/), Redis docs. Approximate LRU by sampling and the logarithmic LFU counter.
+- [Scaling Memcache at Facebook](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala), Nishtala et al. Leases for stampedes and stale sets, and a cache at enormous scale.
+- [singleflight](https://pkg.go.dev/golang.org/x/sync/singleflight), Go. A small, widely used single-flight implementation worth reading.
