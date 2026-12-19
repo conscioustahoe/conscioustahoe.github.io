@@ -11,6 +11,10 @@
     {%- set page_title = page.title ~ " · " ~ config.title %}
     {%- set page_description = page.description or config.description %}
     {%- set page_url = page.permalink %}
+  {%- elif section and section.path != "/" %}
+    {%- set page_title = section.title ~ " · " ~ config.title %}
+    {%- set page_description = section.description or config.description %}
+    {%- set page_url = section.permalink %}
   {%- endif %}
   <title>{{ page_title }}</title>
   <meta name="description" content="{{ page_description }}">

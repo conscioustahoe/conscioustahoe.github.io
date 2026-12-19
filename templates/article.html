@@ -4,7 +4,12 @@
 
 {% block content %}
 <nav class="topbar mono">
+  {%- if page.ancestors | length > 1 %}
+  {%- set parent = get_section(path=page.ancestors | last, metadata_only=true) %}
+  <a class="back" href="{{ parent.permalink }}">← {{ parent.title }}</a>
+  {%- else %}
   <a class="back" href="{{ get_url(path='/') }}">← {{ config.title }}</a>
+  {%- endif %}
   {%- if page.extra.repo %}
   <a class="back" href="{{ page.extra.repo }}">Repository →</a>
   {%- endif %}

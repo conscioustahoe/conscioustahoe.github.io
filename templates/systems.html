@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+
+{% block body_class %}home{% endblock %}
+
+{% block content %}
+<nav class="topbar mono">
+  <a class="back" href="{{ get_url(path='/') }}">← {{ config.title }}</a>
+</nav>
+
+<header class="intro">
+  <h1 class="name">{{ section.title }}</h1>
+  {%- if section.content %}
+  <div class="prose">{{ section.content | safe }}</div>
+  {%- endif %}
+</header>
+
+<ul class="rows">
+  {%- for p in section.pages %}
+  <li class="row row--post">
+    <span class="row__num mono">{% if loop.index < 10 %}0{% endif %}{{ loop.index }}</span>
+    <a class="row__main" href="{{ p.permalink }}">{{ p.title }}</a>
+    <span class="row__aside mono">{{ p.extra.status | default(value="") }}</span>
+  </li>
+  {%- endfor %}
+</ul>
+{% endblock %}
