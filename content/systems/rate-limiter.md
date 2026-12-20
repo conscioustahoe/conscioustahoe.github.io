@@ -1,202 +1,431 @@
 +++
 title = "Rate Limiter"
-description = "A distributed rate limiter for an API doing a million requests a second, plus the client that respects it."
+description = "How an API decides which requests to let through, and how that works across many servers."
 weight = 3
 
 [extra]
-subtitle = "A distributed rate limiter for an API doing a million requests a second, plus the client that respects it."
-status = "9 stages"
+subtitle = "How an API decides which requests to let through, and how that works across many servers."
+status = "10 stages"
 +++
 
-A rate limiter decides whether a request is allowed to go ahead. Without one, a single client in a loop can use up a service that thousands of others depend on, by accident just as easily as on purpose. With one, every client gets a fair share and the service stays up when someone misbehaves.
+A rate limiter answers one question for every request: should this one go through? GitHub's API is a good example. Each signed-in user can make 5,000 requests an hour, and once they go over, every request is rejected with the time their limit resets. Without that, one integration with a bug, like a CI job that checks a build's status in a tight loop, could use up capacity that millions of other developers depend on. The limiter turns the extra requests away cheaply, before they reach the servers doing the real work.
 
-The one we end with sits in the API gateway of a service handling a million requests a second from a hundred million daily users. It limits by user, IP address, API key and endpoint, with rules we can change without a deploy. It adds about a millisecond to each request and keeps working when part of it fails. It doesn't have to be perfectly exact: if a user occasionally squeezes in a request or two over their limit because two servers raced, that's fine. Being fast and staying up matter more.
+We'll start with the simplest limiter that could work, a counter in one process, and run some traffic through it. When it breaks we'll fix it, and keep going until it could sit in front of an API serving a million requests per second from many servers. At the end we switch sides and look at the client that got rejected.
 
-Two facts shape everything that follows. The check runs on every single request, so it has to cost almost nothing. And one client's requests don't arrive in one place. They land on different threads, different machines and even different regions. If one thread on one machine saw every request, a token bucket in memory would be the whole design. It doesn't, so every stage ends up choosing between two kinds of state. **Local** state lives in the memory of whatever is handling the request. It's fast and it's always there, but it only sees part of the traffic. **Shared** state sees every request, but it costs a round trip and it can go down. We'll keep coming back to this choice, and by the end most of the clever tricks turn out to be the same move: keep state local wherever being a little inexact is fine, and share it only where it has to be exact.
+We'll follow one developer, Alice, the whole way. Her app calls the API, and her limit is 10 requests per second. The limiter is allowed to be slightly wrong, because if Alice occasionally gets one extra request nobody is hurt. What it can't be is slow, because it runs on every single request.
 
-We'll follow one user, alice, the whole way through. She's allowed 10 requests a second with bursts of up to 50, and posting a tweet has a tighter limit of its own. We won't cover DDoS protection, quotas measured in days or months, or limits on how many requests can run at once. The end of the page says a word about each.
+1. [Counting requests](#stage-1-counting-requests): three ways to count, and the problem all three share.
+2. [The token bucket](#stage-2-the-token-bucket): controlling speed and bursts separately.
+3. [More than one limit](#stage-3-more-than-one-limit): per user, per endpoint and per IP, and telling the client when to come back.
+4. [Many threads](#stage-4-many-threads): two requests at the same moment.
+5. [Many servers](#stage-5-many-servers): sharing Alice's count.
+6. [A million requests per second](#stage-6-a-million-requests-per-second): splitting the counts across Redis servers.
+7. [When things break](#stage-7-when-things-break): a dead server and a client that won't stop.
+8. [Changing limits without a deploy](#stage-8-changing-limits-without-a-deploy): getting a new limit to every server.
+9. [Retries with backoff](#stage-9-retries-with-backoff): the client that got rejected.
+10. [A circuit breaker](#stage-10-a-circuit-breaker): the client that should stop calling.
 
-1. [The token bucket](#stage-1-the-token-bucket): one client, one process, and which algorithm to use.
-2. [Rules, clients and responses](#stage-2-rules-clients-and-responses): many rules per request, and telling the client when to come back.
-3. [Many threads](#stage-3-many-threads): two of alice's requests at the same moment.
-4. [Many servers](#stage-4-many-servers): where the limiter runs and where the counts live.
-5. [A million requests a second](#stage-5-a-million-requests-a-second): sharding, hot keys and latency.
-6. [When things go wrong](#stage-6-when-things-go-wrong): failed shards, abusive clients and monitoring.
-7. [Changing rules without a deploy](#stage-7-changing-rules-without-a-deploy): getting new limits to every gateway.
-8. [Retries with backoff](#stage-8-retries-with-backoff): the client that got told to slow down.
-9. [A circuit breaker](#stage-9-a-circuit-breaker): the client that should stop calling for a while.
+## Stage 1 · Counting requests
 
-## Stage 1 · The token bucket
+Let's use a limit of 5 requests per minute for now. It's much smaller than Alice's real limit, but small numbers keep the pictures readable and the problems are the same. Here are ten requests from Alice to test with, timed in minutes and seconds from when we start watching: 0:20, then 0:52, 0:54, 0:56 and 0:58, then 1:01, 1:03, 1:05, 1:07 and 1:09.
 
-Alice's app sends requests, and we need to decide for each one whether it goes ahead. There are a few classic ways to do that, and it's worth knowing what each one gets wrong before we pick one.
+A correct limiter never allows more than 5 requests in any 60 seconds. So the first five should get through, and the last five should all be rejected, because each of them comes less than a minute after the first five.
 
-A **fixed window counter** counts requests per calendar minute and resets the count when the next minute starts. It's two numbers and trivially cheap, but it has a blind spot at the edges. 100 requests at 12:00:59 and 100 more at 12:01:00 each fit inside their own minute, so 200 get through in about one second. A **sliding log** fixes that by remembering the timestamp of every request and counting the ones from the last 60 seconds. It's exact, but it stores one timestamp per request, which adds up fast across a hundred million users. A **sliding window counter** gets close to the log's answer with only two numbers. It keeps this minute's count and last minute's, and blends in the part of last minute that still falls inside the last 60 seconds, assuming those requests were spread evenly.
-
-All three answer "how many requests in the last minute?" What we want to say about alice is a little different: 10 requests a second on average, and up to 50 at once if she has been quiet for a while. A **token bucket** says exactly that, it's as cheap as the counters, and it's what most real limiters use, Stripe's among them. So that's the one we'll build.
-
-Picture a bucket that holds up to 50 tokens and gets 10 new tokens every second. Each request takes one token. If the bucket is empty the request is rejected. When alice has been idle her bucket fills up and she can spend it in a burst, but over time she can never go faster than the refill rate.
-
-<figure class="wide">
-<svg class="fig" viewBox="0 0 640 200" role="img" aria-label="Tokens over ten seconds with a capacity of 10 and a refill of 1 token per second. The bucket starts full, a burst of 8 at one second drops it to 2, it refills to 6 by five seconds, a burst of 6 empties it, and it refills to 5 by ten seconds.">
-<line x1="60" y1="40" x2="600" y2="40" class="grid" style="stroke-dasharray:4 3"/>
-<text x="604" y="44" class="tick">10</text>
-<line x1="60" y1="160" x2="600" y2="160" class="grid"/>
-<text x="52" y="164" class="tick" text-anchor="end">0</text>
-<text x="52" y="104" class="tick" text-anchor="end">5</text>
-<text x="52" y="44" class="tick" text-anchor="end">10</text>
-<text x="0" y="24" class="tick">tokens</text>
-<polyline points="60,40 114,40 114,136 330,88 330,160 600,100" fill="none" style="stroke:var(--accent);stroke-width:2"/>
-<text x="122" y="152" class="elab">burst of 8</text>
-<text x="322" y="154" class="elab" text-anchor="end">burst of 6</text>
-<text x="222" y="84" class="elab" text-anchor="middle">refills 1 per second</text>
-<text x="60" y="180" class="tick" text-anchor="middle">0 s</text>
-<text x="330" y="180" class="tick" text-anchor="middle">5 s</text>
-<text x="600" y="180" class="tick" text-anchor="middle">10 s</text>
-<text x="64" y="32" class="tick">capacity</text>
-</svg>
-<figcaption>A smaller bucket than alice&#39;s, so the shape is easy to see: capacity 10, refilling 1 token per second. Bursts drain it, and it refills at a steady rate, never past capacity.</figcaption>
-</figure>
-
-Do we need a timer that adds tokens every second? No, and this is the best part. We store the number of tokens and the time we last looked. When a request comes in we work out how many tokens would have been added since then, add them, cap the result at the capacity, and then decide:
+The simplest thing we can do is keep a counter. Split time into minutes, count the requests in the current minute, and reject once the count reaches 5. When a new minute starts the count goes back to zero. This is called a fixed window counter:
 
 ```python
-class TokenBucket:
-    def __init__(self, rate, capacity, clock=time.monotonic):
-        self.rate, self.capacity = rate, capacity
-        self.clock = clock
-        self.tokens, self.updated = capacity, clock()
+class FixedWindowLimiter:
+    def __init__(self, limit, window, clock=time.monotonic):
+        self.limit, self.window, self.clock = limit, window, clock
+        self.current, self.count = None, 0
 
-    def refill(self):
-        now = self.clock()
-        added = (now - self.updated) * self.rate
-        self.tokens = min(self.capacity, self.tokens + added)
-        self.updated = now
-
-    def allow(self, cost: float = 1) -> bool:
-        self.refill()
-        if self.tokens >= cost:
-            self.tokens -= cost
+    def allow(self):
+        w = int(self.clock() // self.window)
+        if w != self.current:
+            self.current, self.count = w, 0
+        if self.count < self.limit:
+            self.count += 1
             return True
         return False
 ```
 
-If you've read the [KV store](@/systems/kv-store.md#stage-2-keys-that-expire), this is lazy expiry in different clothes. There we didn't delete keys the moment they expired, we noticed when someone read them. Here we don't add tokens on a schedule, we work out what should have been added when someone asks. Either way the work happens on the read, and nothing runs in the background. The clock is passed in for the same reason as before, so tests can move time by hand.
+`clock() // window` turns the time into a window number: 0 during the first minute, 1 during the second. When the number changes, a new window has started and the count resets. The clock is passed in so a test can control time. Let's run Alice's traffic through it:
 
-That's two numbers per client and O(1) per request. The two knobs map straight onto what we wanted to say: `rate` is the sustained speed and `capacity` is the largest burst. `cost` lets some requests count for more than others. An API that charges by work done, like an LLM API counting tokens, can pass the size of each request as its cost. A cost larger than the capacity can never succeed, so we reject that up front.
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 150" role="img" aria-label="Fixed window counter. Window 1 from 0:00 to 1:00 counts five requests and window 2 counts five more. All ten are allowed, and nine of them fall between 0:52 and 1:09.">
+<rect x="70" y="36" width="360" height="60" class="node" style="fill:none"/>
+<rect x="430" y="36" width="180" height="60" class="node" style="fill:none"/>
+<text x="80" y="54" class="nline">window 1 · count 5</text>
+<text x="440" y="54" class="nline">window 2 · count 5</text>
+<rect x="187.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="379.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="391.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="403.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="415.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="433.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="445.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="457.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="469.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="481.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<line x1="379" y1="24" x2="487" y2="24" class="dedge"/>
+<line x1="379" y1="20" x2="379" y2="28" class="dedge"/>
+<line x1="487" y1="20" x2="487" y2="28" class="dedge"/>
+<text x="433.0" y="14" class="elab" text-anchor="middle">9 allowed in 17 seconds</text>
+<line x1="70" y1="96" x2="610" y2="96" class="grid"/>
+<line x1="70" y1="96" x2="70" y2="100" class="grid"/>
+<text x="70" y="112" class="tick" text-anchor="middle">0:00</text>
+<line x1="250" y1="96" x2="250" y2="100" class="grid"/>
+<text x="250" y="112" class="tick" text-anchor="middle">0:30</text>
+<line x1="430" y1="96" x2="430" y2="100" class="grid"/>
+<text x="430" y="112" class="tick" text-anchor="middle">1:00</text>
+<line x1="610" y1="96" x2="610" y2="100" class="grid"/>
+<text x="610" y="112" class="tick" text-anchor="middle">1:30</text>
+<rect x="70" y="131" width="6" height="11" rx="1" class="bar ours"/><text x="82" y="140" class="tick">allowed</text><rect x="146" y="131" width="6" height="11" rx="1" class="shape"/><text x="158" y="140" class="tick">rejected</text>
+</svg>
+<figcaption>A fixed window counter with a limit of 5 a minute. Each window starts again from zero, whatever happened a second earlier.</figcaption>
+</figure>
 
-There's a close cousin called the **leaky bucket**. Requests go into a queue that drains at a fixed rate, so instead of rejecting a burst it smooths the burst out and delays it. That's useful when the thing behind the limiter needs a steady flow, like a payment provider that allows exactly 5 calls a second. For an API it's usually the wrong trade. Queued requests hold memory and connections, clients time out and retry while they wait, and latency becomes unpredictable. Saying no straight away, and saying when to come back, is kinder to everyone.
+All ten get through. The first minute sees five requests and the second minute sees five, so neither count ever goes over the limit. But nine of those requests arrived within 17 seconds. The count resets at 1:00 only because the clock says so, and anyone who sends requests on both sides of the boundary gets twice the limit.
 
-One bucket for alice is a good start, but a real request has to answer to more than one limit.
+To fix this we need to remember when each request happened. A sliding log keeps the timestamps of allowed requests. When a new request arrives it drops the timestamps older than 60 seconds and counts what's left:
 
-## Stage 2 · Rules, clients and responses
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 162" role="img" aria-label="Sliding log at 1:01. The last 60 seconds, from 0:01 to 1:01, already hold five allowed requests, so the five requests between 1:01 and 1:09 are rejected.">
+<rect x="76" y="36" width="360" height="60" class="hl" style="fill-opacity:.14;stroke-opacity:.5"/>
+<line x1="436" y1="28" x2="436" y2="100" class="dedge dash"/>
+<text x="436" y="22" class="dmono" text-anchor="middle">1:01</text>
+<text x="86" y="54" class="nline">the last 60 seconds at 1:01</text>
+<rect x="187.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="379.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="391.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="403.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="415.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="433.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="445.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="457.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="469.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="481.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<line x1="70" y1="96" x2="610" y2="96" class="grid"/>
+<line x1="70" y1="96" x2="70" y2="100" class="grid"/>
+<text x="70" y="112" class="tick" text-anchor="middle">0:00</text>
+<line x1="250" y1="96" x2="250" y2="100" class="grid"/>
+<text x="250" y="112" class="tick" text-anchor="middle">0:30</text>
+<line x1="430" y1="96" x2="430" y2="100" class="grid"/>
+<text x="430" y="112" class="tick" text-anchor="middle">1:00</text>
+<line x1="610" y1="96" x2="610" y2="100" class="grid"/>
+<text x="610" y="112" class="tick" text-anchor="middle">1:30</text>
+<text x="70" y="136" class="dmono" style="white-space:pre">log at 1:01   0:20  0:52  0:54  0:56  0:58   full, so rejected</text>
+<rect x="70" y="149" width="6" height="11" rx="1" class="bar ours"/><text x="82" y="158" class="tick">allowed</text><rect x="146" y="149" width="6" height="11" rx="1" class="shape"/><text x="158" y="158" class="tick">rejected</text>
+</svg>
+<figcaption>A sliding log. The shaded part is the last 60 seconds at 1:01. The 0:20 entry ages out at 1:20 and only then can another request get in.</figcaption>
+</figure>
 
-Alice opens the app on her office Wi-Fi and posts a tweet. That one request should count against her personal limit, against a tighter limit on posting, and against a limit for the office's IP address. So three questions come up: who is the client, which limits apply, and what do we tell the client when it's over?
+That's the right answer: five allowed, five rejected. The cost is memory. We store a timestamp for every request, and with a limit of 1,000 requests an hour and a million users, that's up to 8 GB of timestamps.
 
-Who the client is depends on what the request carries. A logged-in request like alice's has a user id, usually inside the JWT in the `Authorization` header. A developer calling the API has an API key, often in `X-API-Key`. Anonymous traffic only has an IP address, and behind a load balancer that comes from `X-Forwarded-For`. The IP is the weakest of the three. Alice's office, a university or a mobile carrier can put thousands of people behind one address, so IP limits have to be generous and the per-user limit does the real work.
+There's a cheaper middle ground. A sliding window counter keeps just two counts, this minute's and last minute's, and estimates the last 60 seconds from them. At 1:03 we're 3 seconds into the new minute, so the last 60 seconds include the final 57 seconds of the previous minute. If the previous minute's requests were spread evenly, 57/60 of them fall in that range:
 
-Each limit is a **rule**: a rate, a burst and a way to pull a key out of the request. Alice's tweet matches three of them, the user rule at 10 a second with bursts of 50, the post-tweet rule at 1 a second with bursts of 5, and a generous IP rule:
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 178" role="img" aria-label="Sliding window counter at 1:03. The previous minute counted five and the current one counts one. The last 60 seconds cover 57 of the previous minute's 60 seconds, so the estimate is five times 57 over 60 plus one, 5.75, and the request is rejected. At 1:01 the estimate was 4.92 and the request was allowed.">
+<rect x="88" y="36" width="360" height="60" class="hl" style="fill-opacity:.14;stroke-opacity:.5"/>
+<rect x="70" y="36" width="360" height="60" class="node" style="fill:none"/>
+<rect x="430" y="36" width="180" height="60" class="node" style="fill:none"/>
+<text x="98" y="54" class="nline">previous · 5</text>
+<text x="460" y="54" class="nline">current · 1</text>
+<line x1="448" y1="28" x2="448" y2="100" class="dedge dash"/>
+<text x="448" y="22" class="dmono" text-anchor="middle">1:03</text>
+<rect x="187.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="379.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="391.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="403.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="415.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="433.0" y="66" width="6" height="20" rx="1" class="bar ours"/>
+<rect x="445.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="457.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="469.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<rect x="481.0" y="66" width="6" height="20" rx="1" class="shape"/>
+<line x1="70" y1="96" x2="610" y2="96" class="grid"/>
+<line x1="70" y1="96" x2="70" y2="100" class="grid"/>
+<text x="70" y="112" class="tick" text-anchor="middle">0:00</text>
+<line x1="250" y1="96" x2="250" y2="100" class="grid"/>
+<text x="250" y="112" class="tick" text-anchor="middle">0:30</text>
+<line x1="430" y1="96" x2="430" y2="100" class="grid"/>
+<text x="430" y="112" class="tick" text-anchor="middle">1:00</text>
+<line x1="610" y1="96" x2="610" y2="100" class="grid"/>
+<text x="610" y="112" class="tick" text-anchor="middle">1:30</text>
+<text x="70" y="136" class="dmono" style="white-space:pre">1:01   5 × 59/60 + 0 = 4.92   under 5, allowed</text>
+<text x="70" y="154" class="dmono" style="white-space:pre">1:03   5 × 57/60 + 1 = 5.75   over 5, rejected</text>
+<rect x="70" y="165" width="6" height="11" rx="1" class="bar ours"/><text x="82" y="174" class="tick">allowed</text><rect x="146" y="165" width="6" height="11" rx="1" class="shape"/><text x="158" y="174" class="tick">rejected</text>
+</svg>
+<figcaption>A sliding window counter at 1:03. The shaded part is the last 60 seconds, and the counter has to guess how many of the previous minute&#39;s requests fall inside it.</figcaption>
+</figure>
+
+Here the guess is off, because four of the previous minute's five requests came in its last eight seconds. So the counter underestimates at 1:01 and lets one extra request through. In practice the guess is close. Cloudflare checked it against 400 million requests and found 0.003% wrong decisions.
+
+So the sliding log is exact and the counter is a good approximation. Are we done? Not quite. All three methods enforce one number, requests per minute, and one number can't say what we actually want. Say we want Alice to average 10 requests per second. A limit of 600 per minute does that, but it also lets her send all 600 in the same second, which is enough to overload a database. A limit of 10 per second prevents that, but then her app can't make the dozen requests it needs when it first opens. We want to control two things separately: how fast Alice can go on average, and how big a burst she can send at once.
+
+## Stage 2 · The token bucket
+
+Here's the idea. Give Alice a bucket of tokens. Every request takes one token out, and a request that finds the bucket empty is rejected. Tokens drip back in at a steady rate. The bucket has a maximum size, so once it's full, new tokens overflow and are lost.
+
+Those two settings are exactly the two things we wanted. The drip rate is Alice's average speed. The bucket's size, called its capacity, is the biggest burst she can send, because that's how many tokens she can save up. Alice's real limit becomes a rate of 10 tokens per second and a capacity of 50.
+
+Here's our test traffic again, with a bucket that holds 5 tokens and gains one every 12 seconds, which is 5 per minute:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 200" role="img" aria-label="Tokens in Alice's bucket over 90 seconds. It starts full at 5, drops to 4 at 0:20 and refills, then the first burst and the request at 1:01 drain it below one token. One more request gets through at 1:05 and the rest are rejected until the next whole token at 1:16.">
+<line x1="70" y1="40" x2="610" y2="40" class="grid" style="stroke-dasharray:4 3"/>
+<line x1="70" y1="112" x2="610" y2="112" class="dthin"/>
+<line x1="70" y1="130" x2="610" y2="130" class="grid"/>
+<text x="62" y="44" class="tick" text-anchor="end">5</text>
+<text x="62" y="116" class="tick" text-anchor="end">1</text>
+<text x="62" y="134" class="tick" text-anchor="end">0</text>
+<text x="6" y="26" class="tick">tokens</text>
+<text x="250" y="107" class="tick" text-anchor="middle">a whole token</text>
+<polyline points="70.0,40.0 190.0,40.0 190.0,58.0 262.0,40.0 382.0,40.0 382.0,58.0 394.0,55.0 394.0,73.0 406.0,70.0 406.0,88.0 418.0,85.0 418.0,103.0 436.0,98.5 436.0,116.5 460.0,110.5 460.0,128.5 610.0,91.0" fill="none" style="stroke:var(--accent);stroke-width:2"/>
+<text x="226" y="32" class="elab" text-anchor="middle">full</text>
+<text x="370" y="83.19999999999999" class="elab" text-anchor="end">burst drains it</text>
+<circle cx="526" cy="112" r="3" style="fill:var(--accent)"/>
+<text x="532" y="124.6" class="elab">1:16</text>
+<rect x="187.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="379.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="391.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="403.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="415.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="433.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="445.0" y="140" width="6" height="18" rx="1" class="shape"/>
+<rect x="457.0" y="140" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="469.0" y="140" width="6" height="18" rx="1" class="shape"/>
+<rect x="481.0" y="140" width="6" height="18" rx="1" class="shape"/>
+<line x1="70" y1="162" x2="610" y2="162" class="grid"/>
+<line x1="70" y1="162" x2="70" y2="166" class="grid"/>
+<text x="70" y="178" class="tick" text-anchor="middle">0:00</text>
+<line x1="250" y1="162" x2="250" y2="166" class="grid"/>
+<text x="250" y="178" class="tick" text-anchor="middle">0:30</text>
+<line x1="430" y1="162" x2="430" y2="166" class="grid"/>
+<text x="430" y="178" class="tick" text-anchor="middle">1:00</text>
+<line x1="610" y1="162" x2="610" y2="166" class="grid"/>
+<text x="610" y="178" class="tick" text-anchor="middle">1:30</text>
+<rect x="70" y="187" width="6" height="11" rx="1" class="bar ours"/><text x="82" y="196" class="tick">allowed</text><rect x="146" y="187" width="6" height="11" rx="1" class="shape"/><text x="158" y="196" class="tick">rejected</text>
+</svg>
+<figcaption>A token bucket with a capacity of 5 that gains a token every 12 seconds. A request needs a whole token, so while the line is under the dotted line requests are turned away.</figcaption>
+</figure>
+
+The bucket starts full. The request at 0:20 takes a token, and by 0:32 the bucket is full again. The first burst takes four tokens. By 1:01 the bucket has refilled to 1.75 tokens, enough for one request. After that it stays under one token most of the time, and only one more request gets through, at 1:05.
+
+That's seven allowed, two more than the sliding log, and that's on purpose. The bucket doesn't look at any particular 60 seconds. It lets Alice spend what she saved and then holds her to the drip rate. Over a whole hour she can never send more than 5 + 300 requests: one full bucket, then 5 per minute.
+
+How do we make the tokens drip? A timer for every user would mean millions of timers. The trick is that we don't need to add tokens until someone asks. Each bucket stores two numbers: how many tokens it had, and when it last checked. When a request arrives, the time since the last check multiplied by the rate tells us how many tokens dripped in meanwhile:
 
 ```python
-@dataclass(frozen=True)
-class Rule:
-    name: str                  # "user", "ip", "post-tweet"
-    rate: float                # tokens per second
-    burst: float               # bucket capacity
-    # pulls the key from a request, None if the rule doesn't apply
-    key: Callable[[Request], str | None]
+class TokenBucket:
+    def __init__(self, rate, capacity, clock=time.monotonic):
+        self.rate, self.capacity, self.clock = rate, capacity, clock
+        self.tokens = capacity
+        self.last = clock()
 
-@dataclass
-class Decision:
-    allowed: bool
-    limit: int                 # the tightest rule's burst
-    remaining: int             # whole tokens left in it
-    reset_in: float            # seconds until it's full again
-    retry_after: float         # seconds to wait, 0 if allowed
+    def refill(self):
+        now = self.clock()
+        earned = (now - self.last) * self.rate
+        self.tokens = min(self.capacity, self.tokens + earned)
+        self.last = now
+
+    def allow(self):
+        self.refill()
+        if self.tokens >= 1:
+            self.tokens -= 1
+            return True
+        return False
 ```
 
-A request passes only if every rule allows it, and there's a trap in the order. If we take a token from alice's user bucket and then the post-tweet bucket says no, we've spent a token on a request we rejected. So we refill every bucket first, check them all, and only take tokens once all of them would allow it:
+`refill` does all the dripping, and `min` makes the bucket overflow at its capacity. A user who stops sending requests costs nothing, because nothing runs until their next request. The [KV store](@/systems/kv-store.md#stage-2-keys-that-expire) expired keys the same way: instead of doing the work on a timer, do it when someone looks.
+
+A close relative, the leaky bucket, puts requests in a queue and lets them out at a steady rate instead of rejecting them. That's useful when calling a service that needs an even flow. In front of an API it's worse, because queued requests hold connections open and clients time out while they wait. It's better to say no right away and say when to come back.
+
+Here are all four methods on the same traffic:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 166" role="img" aria-label="The same ten requests through four methods. The fixed window allows all ten, the sliding log five, the sliding window counter six and the token bucket seven.">
+<text x="0" y="27" class="dmono">fixed window</text>
+<line x1="220" y1="23" x2="515" y2="23" class="grid"/>
+<rect x="253.0" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="419.4" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="429.8" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="440.2" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="450.6" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="466.2" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="476.6" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="487.0" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="497.4" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="507.8" y="14" width="6" height="18" rx="1" class="bar ours"/>
+<text x="636" y="27" class="tick" text-anchor="end">10 of 10 allowed</text>
+<text x="0" y="61" class="dmono">sliding log</text>
+<line x1="220" y1="57" x2="515" y2="57" class="grid"/>
+<rect x="253.0" y="48" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="419.4" y="48" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="429.8" y="48" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="440.2" y="48" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="450.6" y="48" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="466.2" y="48" width="6" height="18" rx="1" class="shape"/>
+<rect x="476.6" y="48" width="6" height="18" rx="1" class="shape"/>
+<rect x="487.0" y="48" width="6" height="18" rx="1" class="shape"/>
+<rect x="497.4" y="48" width="6" height="18" rx="1" class="shape"/>
+<rect x="507.8" y="48" width="6" height="18" rx="1" class="shape"/>
+<text x="636" y="61" class="tick" text-anchor="end">5 of 10 allowed</text>
+<text x="0" y="95" class="dmono">sliding window counter</text>
+<line x1="220" y1="91" x2="515" y2="91" class="grid"/>
+<rect x="253.0" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="419.4" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="429.8" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="440.2" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="450.6" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="466.2" y="82" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="476.6" y="82" width="6" height="18" rx="1" class="shape"/>
+<rect x="487.0" y="82" width="6" height="18" rx="1" class="shape"/>
+<rect x="497.4" y="82" width="6" height="18" rx="1" class="shape"/>
+<rect x="507.8" y="82" width="6" height="18" rx="1" class="shape"/>
+<text x="636" y="95" class="tick" text-anchor="end">6 of 10 allowed</text>
+<text x="0" y="129" class="dmono">token bucket</text>
+<line x1="220" y1="125" x2="515" y2="125" class="grid"/>
+<rect x="253.0" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="419.4" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="429.8" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="440.2" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="450.6" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="466.2" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="476.6" y="116" width="6" height="18" rx="1" class="shape"/>
+<rect x="487.0" y="116" width="6" height="18" rx="1" class="bar ours"/>
+<rect x="497.4" y="116" width="6" height="18" rx="1" class="shape"/>
+<rect x="507.8" y="116" width="6" height="18" rx="1" class="shape"/>
+<text x="636" y="129" class="tick" text-anchor="end">7 of 10 allowed</text>
+<text x="256.0" y="160" class="tick" text-anchor="middle">0:20</text>
+<text x="464.0" y="160" class="tick" text-anchor="middle">1:00</text>
+<rect x="0" y="151" width="6" height="11" rx="1" class="bar ours"/><text x="12" y="160" class="tick">allowed</text><rect x="76" y="151" width="6" height="11" rx="1" class="shape"/><text x="88" y="160" class="tick">rejected</text>
+</svg>
+<figcaption>The same ten requests through all four methods.</figcaption>
+</figure>
+
+From now on, every limit is a token bucket.
+
+## Stage 3 · More than one limit
+
+One bucket per user isn't enough. Creating an issue costs the service far more than reading one, because it writes to a database and sends notifications, so it gets a tighter limit: 1 per second, with bursts of 5. GitHub does something similar with its limits on creating content. And requests from people who aren't signed in can only be limited by their IP address. When Alice's app creates an issue from her office network, that one request should count against three buckets:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 206" role="img" aria-label="One request, POST /issues from Alice at IP 203.0.113.7, needs a token from three buckets: user alice at 10 per second up to 50, create-issue alice at 1 per second up to 5, and the IP at 100 per second up to 500.">
+<defs><marker id="rr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
+<rect x="0" y="78" width="190" height="50" class="node"/>
+<text x="95" y="99" class="ntitle sm" text-anchor="middle">POST /issues</text>
+<text x="95" y="116" class="nline sm" text-anchor="middle">Alice from 203.0.113.7</text>
+<line x1="192" y1="96" x2="376" y2="36" class="dedge" marker-end="url(#rr)"/>
+<line x1="192" y1="103" x2="376" y2="103" class="dedge" marker-end="url(#rr)"/>
+<line x1="192" y1="110" x2="376" y2="170" class="dedge" marker-end="url(#rr)"/>
+<text x="286" y="96" class="elab" text-anchor="middle">a token from each</text>
+<rect x="380" y="12" width="250" height="46" class="node store"/><text x="505" y="32" class="ntitle sm" text-anchor="middle">user · alice</text><text x="505" y="49" class="nline sm" text-anchor="middle">10 per second, up to 50</text>
+<rect x="380" y="80" width="250" height="46" class="node store"/><text x="505" y="100" class="ntitle sm" text-anchor="middle">create-issue · alice</text><text x="505" y="117" class="nline sm" text-anchor="middle">1 per second, up to 5</text>
+<rect x="380" y="148" width="250" height="46" class="node store"/><text x="505" y="168" class="ntitle sm" text-anchor="middle">ip · 203.0.113.7</text><text x="505" y="185" class="nline sm" text-anchor="middle">100 per second, up to 500</text>
+</svg>
+<figcaption>One request to create an issue answers to three rules, so it needs a token from three buckets. Each rule keeps a separate bucket for every key it sees.</figcaption>
+</figure>
+
+How does the limiter know the request is from Alice? From the request itself. Her app sends an API key with every request, a secret string that identifies her account. A request without one only tells us its IP address.
+
+Each limit is a rule: a rate, a capacity, and a function that picks a key out of the request. The key decides which bucket the request uses. The user rule's key is the user id, so every user gets their own bucket:
+
+```python
+@dataclass
+class Rule:
+    name: str
+    rate: float       # tokens per second
+    capacity: float   # biggest burst
+    key: Callable     # request -> key, or None if it doesn't apply
+
+def creates_issue(r):
+    return r.method == "POST" and r.path.endswith("/issues")
+
+rules = [
+    Rule("user", 10, 50, lambda r: r.user),
+    Rule("create-issue", 1, 5,
+         lambda r: r.user if creates_issue(r) else None),
+    Rule("ip", 100, 500, lambda r: r.ip),
+]
+```
+
+The create-issue rule returns `None` for any request that isn't creating an issue, which means the rule doesn't apply to it.
+
+Checking three buckets has a catch. If we take a token from Alice's user bucket and then find her create-issue bucket empty, we've charged her for a request we're about to reject. So we check first and spend second: refill every bucket, check that they all have a token, and only then take one from each:
 
 ```python
 class RateLimiter:
     def __init__(self, rules, clock=time.monotonic):
         self.rules, self.clock = rules, clock
-        self._buckets: dict[tuple[str, str], TokenBucket] = {}
+        self.buckets = {}   # (rule name, key) -> TokenBucket
 
-    def check(self, request, cost=1) -> Decision:
-        hits = []
-        for rule in self.rules:
-            key = rule.key(request)
-            if key is not None:
-                hits.append(self._bucket(rule, key))
-        for b in hits:
+    def check(self, request):
+        buckets = [self.bucket(rule, key) for rule in self.rules
+                   if (key := rule.key(request)) is not None]
+        for b in buckets:
             b.refill()
-        allowed = all(b.tokens >= cost for b in hits)
-        if allowed:
-            for b in hits:
-                b.tokens -= cost
-        # report the bucket furthest from allowing another request
-        b = max(hits, key=lambda b: (cost - b.tokens) / b.rate)
-        wait = (cost - b.tokens) / b.rate
-        return Decision(allowed, int(b.capacity), int(b.tokens),
-                        (b.capacity - b.tokens) / b.rate,
-                        0.0 if allowed else wait)
+        if all(b.tokens >= 1 for b in buckets):
+            for b in buckets:
+                b.tokens -= 1
+            return True, 0.0
+        # wait until the emptiest bucket earns a whole token
+        return False, max((1 - b.tokens) / b.rate for b in buckets)
+
+    def bucket(self, rule, key):
+        if (rule.name, key) not in self.buckets:
+            self.buckets[rule.name, key] = TokenBucket(
+                rule.rate, rule.capacity, self.clock)
+        return self.buckets[rule.name, key]
 ```
 
-`_bucket` looks up the bucket for a rule and key and creates a full one on first use. It's keyed by both, so alice has separate buckets for separate rules. The decision describes the tightest bucket, the one that needs the longest to afford another request, because that's the limit the client will run into first.
-
-Say alice posts five tweets in a row. Her post-tweet bucket started with 5 tokens and now has none, so the sixth is rejected. What do we send back? HTTP 429 Too Many Requests, plus headers that tell her app where it stands:
+When a request is rejected, `check` also says how long to wait. That goes back to the client. Say Alice's app creates six issues in a row. The first five empty her create-issue bucket, and the sixth gets this response:
 
 ```text
 HTTP/1.1 429 Too Many Requests
-X-RateLimit-Limit: 5
-X-RateLimit-Remaining: 0
-X-RateLimit-Reset: 5
 Retry-After: 1
 ```
 
-`Retry-After` is the one that matters most, and it's the refill arithmetic from stage 1 run backwards. Instead of asking how many tokens a stretch of time adds, we ask how much time it takes to add the tokens we're missing. Alice needs 1 token, has 0 and gains 1 a second, so she can try again in 1 second, and the bucket is full again in 5. The `X-RateLimit-*` headers go on successful responses too, so a well-behaved client can slow down before it ever hits the limit. They aren't fully standard yet. Some APIs send the reset as a Unix timestamp, while the IETF draft for `RateLimit` headers uses seconds from now. We use seconds from now, because then the answer doesn't depend on the client's clock.
+429 is the HTTP status for too many requests. `Retry-After` tells Alice's app to try again in 1 second, which is how long her create-issue bucket takes to earn a token back. Many APIs also send headers like `X-RateLimit-Remaining` on every response, so a client can slow down before it's rejected.
 
-What happens to the buckets of users who stopped calling? The dict keeps every one of them, and with millions of users that's real memory. The token bucket hands us a neat answer here. A bucket that has been idle long enough to refill completely, which is `capacity / rate` seconds, is identical to a brand new bucket. So deleting it loses nothing, because the next request would just create a full bucket again. That's a TTL, the same idea as a key that expires in the KV store, with the TTL set by the bucket's own numbers. A background sweep can drop every bucket that has been idle that long, or we can cap the dict with the [LRU cache](@/systems/lru-cache.md).
+One more problem. The `buckets` dict gets an entry for every user and IP we've ever seen, and it only grows. But notice that a bucket left alone long enough fills up, and a full bucket behaves exactly like a brand new one. So a bucket that's been idle for capacity / rate seconds can be deleted without changing any answer. That's 5 seconds for Alice's user bucket. A background thread that sweeps out idle buckets keeps the dict small.
 
-All of this assumes one request at a time. Real servers don't work like that.
+## Stage 4 · Many threads
 
-## Stage 3 · Many threads
+So far we've assumed one request at a time. A real server handles hundreds at once, on different threads. Say Alice's bucket has one token left and two of her requests arrive at the same moment. Both threads read 1 token, both decide there's enough, and both write back 0. Two requests got through on one token.
 
-Alice's phone and laptop both send a request at the same moment, and two threads pick them up. Look at what `check` does: it reads the token counts, works out new ones and writes them back. If both threads do that at the same time, both can read 1 token, both decide there's enough, and both let their request through. We just allowed two requests with one token.
-
-The fix is a lock around the read and the write. One lock for the whole limiter would work, but then every request in the service waits on the same lock, even for different users. Instead we can do what the [sharded LRU cache](@/systems/lru-cache.md#stage-3-many-threads) did and hash each bucket to one of a fixed set of locks. This is called **lock striping**. There's a twist, though: one request touches several buckets, so it may need several locks.
+The usual fix is a lock, which lets only one thread at a time touch a bucket. One lock for the whole limiter would work, but every request on the server would wait in a single line, even requests for different buckets. Instead we make 64 locks and hash each bucket to one of them. Two requests only wait for each other if their buckets share a lock. This is called lock striping, and the [LRU cache](@/systems/lru-cache.md#stage-3-many-threads) used the same idea. A request touches up to three buckets, so it may need up to three locks:
 
 ```python
 class ConcurrentRateLimiter(RateLimiter):
     def __init__(self, rules, stripes=64, clock=time.monotonic):
         super().__init__(rules, clock)
-        self._locks = [threading.Lock() for _ in range(stripes)]
+        self.locks = [threading.Lock() for _ in range(stripes)]
 
-    def check(self, request, cost=1) -> Decision:
-        stripes = sorted({
-            hash((rule.name, key)) % len(self._locks)
-            for rule in self.rules
-            if (key := rule.key(request)) is not None})
-        for i in stripes:
-            self._locks[i].acquire()
+    def check(self, request):
+        ids = sorted({hash((rule.name, key)) % len(self.locks)
+                      for rule in self.rules
+                      if (key := rule.key(request)) is not None})
+        for i in ids:
+            self.locks[i].acquire()
         try:
-            return super().check(request, cost)
+            return super().check(request)
         finally:
-            for i in reversed(stripes):
-                self._locks[i].release()
+            for i in ids:
+                self.locks[i].release()
 ```
 
-Why sorted? Picture thread A holding stripe 3 and waiting for stripe 7, while thread B holds stripe 7 and waits for stripe 3. Neither can move, forever. If every thread takes its locks in ascending order, that cycle can't form, because whoever gets stripe 3 first also gets to stripe 7 first. The set matters too. Two buckets can hash to the same stripe, and a plain `Lock` taken twice by the same thread deadlocks on itself, so we take each stripe only once.
+Two details matter here. First, the locks are always taken in sorted order. If one thread held lock 3 and waited for lock 7 while another held lock 7 and waited for lock 3, both would wait forever. That's called a deadlock, and taking locks in the same order everywhere makes it impossible. Second, the lock numbers go into a set, because two buckets can hash to the same lock, and a thread that takes the same lock twice waits on itself forever.
 
-A bucket always maps to the same stripe, so two requests that share a bucket are always serialized, while requests with no buckets in common mostly run side by side. The buckets still live in one shared dict, and that's fine in CPython because a single dict lookup or insert can't be interrupted halfway. The sweep that drops idle buckets has to take a bucket's stripe lock before deleting it, or it could delete a bucket another thread is in the middle of updating.
+Keep this pattern in mind: hash each bucket to one of a fixed set of owners, and take everything a request needs before changing anything. It comes back at a much bigger scale in stage 6.
 
-Keep the shape of this stage in mind: hash each bucket to one of a fixed set of owners, and make sure a request holds every owner it needs before it touches anything. It comes back two stages from now, one level up.
+## Stage 5 · Many servers
 
-## Stage 4 · Many servers
+One server can't handle a million requests per second, so we run many, with a load balancer spreading requests across them. Now the limiter breaks again. If each server keeps its own buckets, each one only sees some of Alice's requests. With ten servers she gets ten buckets, and her limit is effectively 100 per second instead of 10.
 
-Now the service runs on a fleet of servers, and alice's phone and laptop land on different ones. If each server keeps its own buckets, alice gets her full limit on every server she touches, so with ten servers she gets ten times her limit. This is the local versus shared choice for the first time. Local buckets are free and always available, but each one sees only part of alice's traffic. That leaves two questions: where does the limiter run, and where do the counts live?
+This is the central problem of the whole design. Data a server keeps in its own memory is fast and always there, but it only knows what that server saw. Data kept somewhere every server can reach knows everything, but every read is a trip over the network, and the network can fail. Alice's buckets have to be shared.
 
-There are three places it could run. It could run **inside each app server** as a library, which costs nothing extra per request but only sees that server's share of the traffic, so it needs shared state anyway. It could be a **separate service** that every app server asks before handling a request. That keeps the logic in one place, but it adds a network hop to every request and another service that can go down. Or it could run in the **API gateway**, the layer every request already passes through on its way in. That's where most production limiters live, and it's what we'll do:
+First, where does the limiter run? Requests to an API usually pass through an API gateway first, a server that checks the API key and forwards the request to an app server. If the limiter runs in the gateway, rejected requests never reach the app servers at all:
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 160" role="img" aria-label="Requests go from clients to the API gateway, where the rate limiter runs. Allowed requests go on to the app servers and rejected ones get a 429 back.">
@@ -215,13 +444,11 @@ There are three places it could run. It could run **inside each app server** as 
 <figcaption>The limiter runs in the gateway, so a rejected request never reaches an app server.</figcaption>
 </figure>
 
-The gateway's big advantage is that a rejected request costs almost nothing. It never reaches an app server, never opens a database connection and never runs any business logic. The catch is that the gateway only sees what's in the HTTP request: the path, the headers, the IP and the auth token. A rule like "pro users get more" needs the tier to be in the token as a claim, because the gateway can't look it up in the app's database on every request.
+For the shared buckets we'll use Redis, an in-memory database that every gateway can talk to. Redis runs one command at a time, so two commands never overlap, and each one takes well under a millisecond. Each bucket becomes a Redis hash, which is a key holding a few named fields. Ours are `tokens` and `last`.
 
-The counts have to be shared, so they live somewhere every gateway can see. Redis is the usual choice, since it's fast, it keeps everything in memory, it can expire keys on its own and it runs commands one at a time.
+But the race from stage 4 is back. A gateway reads Alice's bucket, works out the new token count, and writes it back. That's two commands, and another gateway's commands can run in between. Two requests spend one token again, this time from different machines.
 
-For a fixed window this is nearly free. `INCR` on a key like `rate:alice:28734012` adds one and returns the new count in a single atomic step, so two gateways can never read the same count. There's one classic bug. The key needs an expiry so old windows don't pile up, and the natural code is `INCR` followed by `EXPIRE` when the count is 1. If the gateway dies between those two commands, the key never expires and that user is limited forever. Setting the key with its expiry first (`SET key 0 EX 60 NX`) and then calling `INCR` avoids the gap.
-
-The token bucket is harder because it reads, does arithmetic and writes. Done as separate commands, `HMGET` then `HSET`, two gateways can both read alice's last token and both allow their request. That's the race from stage 3 again, now between machines instead of threads. Wrapping the `HSET` in `MULTI` doesn't help, because the read happened before the transaction started. Redis's answer is a **Lua script**. Redis runs a script start to finish without running anything else in between, so the whole read, refill and spend becomes one atomic step:
+Redis's answer is a Lua script. A script runs inside Redis from start to finish, with no other command in between. So we move the whole check into a script, with the same check-then-spend logic as `RateLimiter.check`:
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 180" role="img" aria-label="Three gateways each send the token bucket script to one Redis, which runs it atomically.">
@@ -241,38 +468,42 @@ The token bucket is harder because it reads, does arithmetic and writes. Done as
 </figure>
 
 ```lua
--- KEYS[1] = bucket key, ARGV = rate, capacity, cost
-local rate, cap = tonumber(ARGV[1]), tonumber(ARGV[2])
-local cost = tonumber(ARGV[3])
+-- KEYS: bucket keys. ARGV: rate and capacity for each key.
 local t = redis.call("TIME")
 local now = t[1] + t[2] / 1e6
-local b = redis.call("HMGET", KEYS[1], "tokens", "ts")
-local tokens = tonumber(b[1]) or cap
-local ts = tonumber(b[2]) or now
-tokens = math.min(cap, tokens + (now - ts) * rate)
-local ok = tokens >= cost
-if ok then tokens = tokens - cost end
-redis.call("HSET", KEYS[1], "tokens", tokens, "ts", now)
-redis.call("PEXPIRE", KEYS[1], math.ceil(cap / rate * 1000))
-return {ok and 1 or 0, math.floor(tokens)}
+local tokens, ok, wait = {}, true, 0
+for i, key in ipairs(KEYS) do
+  local rate, cap = tonumber(ARGV[2*i-1]), tonumber(ARGV[2*i])
+  local b = redis.call("HMGET", key, "tokens", "last")
+  local n, last = tonumber(b[1]) or cap, tonumber(b[2]) or now
+  tokens[i] = math.min(cap, n + (now - last) * rate)
+  if tokens[i] < 1 then
+    ok, wait = false, math.max(wait, (1 - tokens[i]) / rate)
+  end
+end
+for i, key in ipairs(KEYS) do
+  local rate, cap = tonumber(ARGV[2*i-1]), tonumber(ARGV[2*i])
+  if ok then tokens[i] = tokens[i] - 1 end
+  redis.call("HSET", key, "tokens", tokens[i], "last", now)
+  redis.call("PEXPIRE", key, math.ceil(cap / rate * 1000))
+end
+return {ok and 1 or 0, math.ceil(wait * 1000)}
 ```
 
-It's the same arithmetic as stage 1, with three details worth noticing. The time comes from Redis itself with `TIME`, not from the gateways. A fleet of gateways has as many slightly different clocks, and one whose clock runs ahead would refill buckets faster than it should. The expiry is `capacity / rate`, the idle-bucket TTL from stage 2, so Redis cleans up after us. And the rate and capacity arrive as arguments on every call instead of being stored in Redis, which pays off when rules change in stage 7.
+The first loop refills and checks every bucket. The second spends a token from each, but only if all of them had one. Three things are new compared to the Python version. The time comes from Redis's clock (`TIME`) instead of each gateway's, because gateway clocks drift apart and one running fast would hand out extra tokens. `PEXPIRE` tells Redis to delete a bucket after capacity / rate seconds without use, which is the idle-bucket cleanup from stage 3 for free. And the rates and capacities arrive as arguments on every call instead of being stored in Redis, which will matter in stage 8.
 
-The gateway loads the script once with `SCRIPT LOAD` and then calls it by its hash with `EVALSHA`, so the script text doesn't travel over the network on every request. The script also returns the tokens left, which is what the gateway needs for its headers.
+The script returns whether the request is allowed and how many milliseconds to wait if not. Each gateway loads the script into Redis once and from then on calls it by its hash with `EVALSHA`, so the script's text isn't sent with every request.
 
-We bought one true count for alice no matter which gateway she hits. We paid for it with a network round trip on every request, and a Redis that everything now depends on.
+## Stage 6 · A million requests per second
 
-## Stage 5 · A million requests a second
+Can one Redis keep up? A million requests per second means at least a million script calls per second, and a single Redis runs somewhere around 50,000 to 100,000 short scripts per second. We're 10 to 20 times short. The buckets need to be split across many Redis servers, each holding a slice. Each slice is called a shard.
 
-Can one Redis keep up? Each request runs the script for every rule that applies, say two or three of them. At a million requests a second that's two or three million script calls a second. A single Redis instance runs one command at a time on one core, and a small script like ours manages somewhere around 50,000 to 100,000 calls a second. We're off by a factor of 20 to 60, so we have to split the data across many Redis instances, called **shards**.
+Redis Cluster does the splitting. It hashes every key to one of 16,384 slots, and each server owns a range of slots. Gateways know which server owns which slot and send each call straight there.
 
-How do we split it? By the bucket key, so each bucket lives on exactly one shard. Redis Cluster does this for us. It hashes each key to one of 16,384 slots, and each shard owns a range of slots. When we add a shard, some slots move to it and only the keys in those slots move with them. The gateways use a cluster-aware client that knows which shard owns which slot and sends each call straight there.
-
-This is stage 3 one level up. There we hashed each bucket to one of 64 locks inside one process. Here we hash it to one of 16,384 slots across machines. Both are the same idea: give every bucket exactly one owner, so the owner can serialize all the updates to it.
+This is lock striping again, one level up. In stage 4 each bucket hashed to one of 64 locks, and here each bucket hashes to one of 16,384 slots. The second half of the pattern comes back too. In stage 4 a request took every lock it needed before touching anything. Here a script can only touch keys on one server, so Alice's buckets have to live together. Redis Cluster lets us arrange that: if a key contains braces, only the part inside the braces is hashed. So `rl:{alice}:user` and `rl:{alice}:create-issue` always land on the same server, and one script call handles both:
 
 <figure class="wide">
-<svg class="fig" viewBox="0 0 640 210" role="img" aria-label="Gateways hash each bucket key to a slot. Each slot belongs to one of three shards, so all of alice's buckets live on shard 1, bob's on shard 2 and carol's on shard 3. Each shard has a replica.">
+<svg class="fig" viewBox="0 0 640 210" role="img" aria-label="Gateways hash each bucket key to a slot. Each slot belongs to one of three shards, so all of Alice's buckets live on shard 1, Bob's on shard 2 and Carol's on shard 3. Each shard has a replica.">
 <defs><marker id="rs" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
 <rect x="0" y="14" width="110" height="34" class="node"/><text x="55" y="35" class="dmono" text-anchor="middle">gateway 1</text>
 <rect x="0" y="70" width="110" height="34" class="node"/><text x="55" y="91" class="dmono" text-anchor="middle">gateway 2</text>
@@ -295,59 +526,49 @@ This is stage 3 one level up. There we hashed each bucket to one of 64 locks ins
 <line x1="542" y1="176" x2="558" y2="176" class="dedge dash"/>
 <text x="265" y="130" class="elab" text-anchor="middle">same tag, same shard</text>
 </svg>
-<figcaption>Redis Cluster hashes the part of the key in braces to one of 16,384 slots, and each shard owns a range of slots. Every bucket for alice lands on the same shard.</figcaption>
+<figcaption>Redis Cluster hashes the part of the key in braces to one of 16,384 slots, and each shard owns a range of slots. Every bucket for Alice lands on the same shard.</figcaption>
 </figure>
 
-The other half of stage 3 comes back too. A request had to hold every lock it needed before touching anything, and here a script can only touch keys on a single shard. So we want all of alice's buckets on the same shard. The braces in `rl:{alice}:user` are a **hash tag**. When a key contains braces, Redis Cluster hashes only the part inside them, so `rl:{alice}:user` and `rl:{alice}:post-tweet` land on the same shard, and one script call can check and spend both atomically.
+Her IP bucket, `rl:{203.0.113.7}:ip`, will usually be on a different server, so this request costs two script calls, sent in parallel. The two calls aren't one atomic step, so a request rejected by the IP bucket may still have spent one of Alice's tokens. That's the kind of small error we said we'd accept. At two calls per request we need two million calls per second, which works out to 20 to 40 shards.
 
-The IP bucket, `rl:{203.0.113.7}:ip`, has a different tag, so it usually lives on a different shard. The gateway calls both shards in parallel, which costs one round trip of latency instead of two, but now the check is no longer atomic across them. A request rejected by the IP bucket might still have spent one of alice's tokens. That's the kind of small inaccuracy we said we'd accept.
+Memory isn't a problem. A bucket is about 100 bytes, and idle buckets expire. Even if all 100 million daily users had a live bucket at the same moment, that's 10 GB across the whole cluster.
 
-How much memory do we need? Each bucket is a small hash with two fields, around 100 bytes in Redis with its key. Only users active in the last `capacity / rate` seconds have a bucket at all, because idle ones expire. Even if all 100 million daily users had one at the same moment, that's about 10 GB, or half a gigabyte per shard across 20 shards. Memory isn't the constraint here. Throughput is.
+One kind of limit can't be split. Say we also want a global cap of 800,000 requests per second, to protect the whole API. That's a single bucket that every request touches, so every request goes to the one server that owns it. A key like that is called a hot key, and more shards don't help, because one key can't be split. The fix is to go back to local state. With 50 gateways, each one enforces 16,000 per second in its own memory. The total is only roughly 800,000, which is fine for a safety cap.
 
-There's one key sharding can't help with: the global limit. A rule that caps the whole service at, say, 800,000 requests a second is a single bucket that every request touches, so it all lands on one shard. That's a **hot key**, and it would put a million calls a second on one Redis. The fix is to move it back to local state. If there are 50 gateways and the load balancer spreads traffic evenly, each gateway enforces a fiftieth of the global limit with a bucket in its own memory. If the load is uneven, the total can drift a little above or below the limit. That's fine, because a global limit is a safety net, not a contract with a customer.
+What about latency? A Redis call inside one data centre takes a fraction of a millisecond, as long as gateways keep connections open instead of opening a new one for every request. Across the world it's different: Tokyo to Virginia is about 150 milliseconds. So each region gets its own Redis cluster, and Alice's limit is enforced per region. If she somehow uses two regions at once she gets double, which almost never matters.
 
-What about latency? Our budget is a few milliseconds, and a call to Redis in the same data center takes well under one, as long as we don't open a new connection each time. A fresh TCP connection, plus TLS, costs several round trips before the first byte, so each gateway keeps a pool of open connections to every shard. Across regions the picture changes. A gateway in Tokyo calling Redis in Virginia pays about 150 ms per request, which blows the budget on its own. So each region gets its own Redis cluster, and counts are shared within a region but local to it. If alice sends traffic to two regions at once, she could get up to twice her limit, which for almost every API is fine.
+## Stage 7 · When things break
 
-So far everything has worked. Next we break it.
+Now the shard holding `{alice}` dies. The gateway has no bucket to check. It can let the request through, which is called failing open, or reject it, which is called failing closed. Rejecting everyone because the limiter broke is usually worse than the problem the limiter prevents, so most limits fail open. Login attempts are the exception, because a broken limiter there invites password guessing.
 
-## Stage 6 · When things go wrong
+Failing open has a catch. Redis is most likely to break during a huge traffic spike, which is exactly when the app servers need protecting. A better option is the trick from the global cap: fall back to local state. Each gateway switches to an in-memory bucket with Alice's limit divided by the number of gateways. Limits become approximate, but floods are still stopped. To make dead shards rare, each shard also has a replica, a copy that takes over when it dies. The copy can be a few writes behind, which only means a few users get a few extra tokens.
 
-The shard that owns `{alice}` goes down. Every user whose keys live there suddenly has no bucket we can check, and the gateway has to decide what to do with their requests. There are two obvious answers.
+The other way things break is a client that won't stop. Say Alice's API key leaks and someone sends 20,000 requests per second with it. Almost all of them are rejected, but every rejection still runs a script on Alice's shard and slows it down for every other user there. So each gateway keeps a deny list in memory. When Redis says a bucket needs 1 second to earn a token, the gateway rejects requests for that bucket by itself for that second, without asking Redis. The flood now costs Redis about one call per gateway per second. The deny list holds buckets, not users, so running out of create-issue tokens doesn't block Alice's reads.
 
-**Failing open** lets the requests through unchecked. The limiter being broken doesn't break the API, and most of the time traffic is normal anyway. **Failing closed** rejects them, which is the only safe choice when the limit protects something sensitive, like login attempts or payments. Failing open has a catch that's easy to miss: the limiter tends to fail at the worst possible time. Redis is most likely to fall over during a huge traffic spike, which is exactly when the backends need protecting the most. Turning off the limiter right then can take the whole service down with it. So "fail open" isn't the safe default it sounds like.
+Clients that hit their limits over and over can be blocked for longer. Real attacks from thousands of addresses are handled before any of this, by DDoS protection like Cloudflare in front of the gateways. And someone should get paged when gateways fall back to local limits, because while they do, every limit is approximate.
 
-There's a middle path, and it's the global-limit trick from stage 5 again: when shared state isn't available, fall back to local state. Each gateway switches to a token bucket in its own memory, with alice's limit divided by the number of gateways. She doesn't notice, a flood still gets cut down, and the cost is that limits are only approximate until the shard comes back. To make that rare, each shard has a replica, and Redis Cluster promotes the replica when the primary dies. Replication is asynchronous, so the last few updates before a failover can be lost. For a rate limiter that means a few users get a few extra tokens, which is fine.
+## Stage 8 · Changing limits without a deploy
 
-The next problem is a client that hammers us. Say alice's API key leaks and a script somewhere sends 20,000 requests a second with it. Almost all of them get rejected, but every rejection still costs a call to the one shard that owns `{alice}`, so one bad client can overload a shard and slow down every other user on it. The fix is local state once more, a small **deny cache** in each gateway. When a check fails, the gateway remembers that the bucket which said no, here `rl:{alice}:user`, is empty for the next `retry_after` seconds, and rejects requests that need it without asking Redis. It's a cache with a TTL, and the TTL comes straight from the token bucket's own arithmetic. The entry is per bucket rather than per client, so hitting the tweet limit doesn't block alice's reads. The script now costs us one Redis call per gateway per wait, no matter how fast it sends.
+Alice upgrades to a paid plan, and her limit should go from 10 to 100 requests per second right now, not at the next deploy. So rules live in a database, and every gateway keeps a copy in memory, because reading the database on every request would be far too slow.
 
-Clients that keep hitting the limit, say ten times in a minute, can go on a blocklist for a longer cooldown. Traffic that's a real attack, millions of requests from thousands of addresses, is a different problem. It belongs to DDoS protection in front of the gateway, like Cloudflare or AWS Shield, before it ever reaches us. Not every heavy client is an abuser, though. A partner running a big sync job or a mobile app that refreshes too eagerly needs a higher tier, a batch endpoint or a client that reads our headers and slows down on its own.
+How does a change reach every gateway? Gateways can poll, fetching all the rules every 30 seconds. That's simple, and a gateway that misses an update gets it next time, but a change can take 30 seconds to arrive. Or the rules service can push each change the moment it happens. That's fast, but a gateway that was disconnected at that moment never hears about it. Doing both gives fast updates, with polling as a safety net.
 
-How do we know any of this is working? A few numbers tell us most of it: allowed and rejected requests per rule, how long each check takes at the 99th percentile, CPU and memory on each shard, and how often gateways fall back to local limits. That last one gets an alert, since every minute in fallback is a minute of approximate limits.
+Alice's existing bucket doesn't need to change at all. Redis only stores her token count and a timestamp, and the rate and capacity arrive with every script call. Her next request simply refills at the new rate.
 
-The limiter now survives its own failures. The last piece on the server side is changing its rules.
-
-## Stage 7 · Changing rules without a deploy
-
-Alice upgrades to the pro plan, and her limit should go from 10 a second to 100. Rules change like this all the time. Sales gives a customer a higher limit, a new endpoint needs one, or an incident calls for tightening a limit right now. None of that should need a deploy, so rules live in a database behind a small rules service, and every gateway keeps a copy in memory. That's the local versus shared choice for configuration: reading rules from memory costs nothing per request, and the price is that a change takes a moment to reach every gateway.
-
-How do changes reach the gateways? The simple way is **polling**: every gateway fetches the rules every 30 seconds. It's easy and robust, because a gateway that missed an update gets it on the next poll. The cost is delay, up to 30 seconds before every gateway agrees. The faster way is **pushing**: the rules service publishes each change, for example over Redis pub/sub, and gateways apply it within a second. Push is fast but fragile, since a gateway that was disconnected at the moment of the change never hears about it. So we use both. Push makes changes fast and the poll is a backup that catches anything a gateway missed.
-
-What happens to alice's existing bucket? This is where passing the rate and capacity into the script on every call pays off. The bucket in Redis only stores tokens and a timestamp, the same two numbers as in stage 1, so the next call simply refills at the new rate and caps at the new capacity. Alice gets her pro limit on her very next request, and nothing has to be migrated or deleted.
-
-A rule that's too tight can reject real customers at scale, so new rules can start in **shadow mode**. The gateway evaluates them and records what they would have rejected, but lets the requests through. Once the numbers look right we switch the rule to enforcing, and if something goes wrong, turning it off is just another rule change.
+A new rule can also start in shadow mode, where the gateway records what the rule would reject but lets everything through. Once the numbers look right, the rule is switched on.
 
 ## The whole design
 
-Put together, the server side is a handful of parts from the stages above:
+Here's Alice's request to create an issue going through everything:
 
 <figure class="wide">
-<svg class="fig" viewBox="0 0 640 250" role="img" aria-label="The full design. Clients reach the API gateway, which holds a rules cache, a local deny cache and the token bucket check. Allowed requests go to app servers. The gateway runs the token bucket script on the Redis cluster. A rules service pushes changes to the gateway, with a poll as backup.">
+<svg class="fig" viewBox="0 0 640 250" role="img" aria-label="The full design. Clients reach the API gateway, which holds a rules cache, a deny list and the token bucket check. Allowed requests go to app servers. The gateway runs the token bucket script on the Redis cluster. A rules service pushes changes to the gateway, with a poll as backup.">
 <defs><marker id="rf" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
 <rect x="0" y="96" width="90" height="38" class="node"/><text x="45" y="120" class="dmono" text-anchor="middle">clients</text>
 <rect x="150" y="60" width="200" height="110" class="node store"/>
 <text x="250" y="82" class="ntitle sm" text-anchor="middle">API gateway</text>
 <rect x="166" y="94" width="168" height="20" class="node design"/><text x="250" y="108" class="nline sm" text-anchor="middle">rules cache</text>
-<rect x="166" y="118" width="168" height="20" class="node design"/><text x="250" y="132" class="nline sm" text-anchor="middle">local deny cache</text>
+<rect x="166" y="118" width="168" height="20" class="node design"/><text x="250" y="132" class="nline sm" text-anchor="middle">deny list</text>
 <rect x="166" y="142" width="168" height="20" class="node design"/><text x="250" y="156" class="nline sm" text-anchor="middle">token bucket check</text>
 <rect x="480" y="20" width="150" height="36" class="node"/><text x="555" y="43" class="dmono" text-anchor="middle">app servers</text>
 <path d="M485.0,112 L485.0,168 A70.0,8 0 0 0 625.0,168 L625.0,112" class="shape"/><ellipse cx="555" cy="112" rx="70.0" ry="8" class="shape"/><text x="555" y="150.0" class="dmono" text-anchor="middle">Redis cluster</text>
@@ -360,30 +581,20 @@ Put together, the server side is a handful of parts from the stages above:
 <line x1="250" y1="204" x2="250" y2="174" class="dedge" marker-end="url(#rf)"/>
 <text x="262" y="194" class="elab">push, with a poll as backup</text>
 </svg>
-<figcaption>The whole limiter. Rules and recently blocked clients are cached in each gateway, and the only network hop on the hot path is one script call to the shard that owns the key.</figcaption>
+<figcaption>The whole limiter. Rules and the deny list live in each gateway&#39;s memory, and the only network calls on a request are script calls to the shards that own its buckets.</figcaption>
 </figure>
 
-Each request reads its rules from the gateway's memory, checks the local deny cache, and then runs one script on the shard that owns the user's hash tag. Almost every decision along the way was the same choice between local and shared state:
+The gateway already has the rules in memory, so it knows this request needs Alice's user bucket, her create-issue bucket and her office's IP bucket. None of them is on its deny list, so it sends two scripts in parallel, one to Alice's shard and one to the IP's shard. Both say yes, and the request goes on to an app server. The whole check took well under a millisecond.
 
-| Decision | State | What it buys | What it costs |
-|---|---|---|---|
-| Token buckets in Redis | shared | one true count per user | a round trip per request |
-| Hash tag per user | shared, one shard | all of a user's rules in one atomic call | the IP bucket is checked separately |
-| Global limit split per gateway | local | no hot key | approximate when load is uneven |
-| Redis cluster per region | local to a region | stays inside the latency budget | up to 2x across regions |
-| Fallback when a shard fails | local | still limits during an outage | approximate until it recovers |
-| Deny cache | local | an abuser costs one call per wait | a loosened rule waits for entries to expire |
-| Rules cached in each gateway | local | no lookup per request | changes take a moment to arrive |
+Notice the pattern. Only Alice's buckets are shared, because only they need to be close to exact. Everything else, the rules, the deny list, the global cap and the fallback buckets, lives in each gateway's memory and is allowed to be slightly wrong. Most of the design was deciding which side of that line each piece goes on.
 
-The pattern is the point. Only the per-user count has to be exact, so it's the only thing we pay to share. Everything else stays local, and we accept being slightly off in exchange for speed and staying up.
+## Stage 9 · Retries with backoff
 
-## Stage 8 · Retries with backoff
+Now let's switch sides and look at Alice's app. Its sixth new issue just got a 429. What should it do? Many errors are temporary: a 429 means wait, a 503 means the server is briefly overloaded, and a timeout might just be a lost packet. Retrying makes sense. Retrying immediately doesn't.
 
-Now we switch sides and look at alice's app. Her sixth tweet came back with a 429. A failed request isn't always a real failure. It might have hit a rate limit (429), a server that was briefly overloaded (503) or a network blip. Trying again is often the right thing to do. Trying again immediately usually isn't.
+Picture a service that hiccups for a second, and a thousand clients all get an error at the same moment. If they all retry immediately, they hit it again just as it's recovering. If they all wait exactly one second, the same wave arrives one second later. They need to wait longer each time, and they need to not all wait the same amount.
 
-Why not retry right away? Picture a service that hiccups for a second, and a thousand clients that all see an error at the same moment. If they all retry immediately, they hit the service with a second wave exactly when it's trying to recover. If they all wait one second and retry, the wave just arrives a second later. Waiting longer each time helps, but as long as every client follows the same schedule they stay in lockstep.
-
-The fix has two parts. **Exponential backoff** doubles the wait after each failure, so a client that keeps failing backs off quickly. **Jitter** makes each wait random, so clients that failed together spread out instead of retrying together. The simplest version, called full jitter, waits a random time between zero and the backoff:
+Exponential backoff handles the first part: double the wait after each failure, so 1 second, then 2, then 4. Jitter handles the second: wait a random time between zero and that number, so clients that failed together spread out. Together this is called full jitter:
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 190" role="img" aria-label="Retry delays with full jitter. Retry 1 waits a random time between 0 and 1 second, retry 2 between 0 and 2, retry 3 between 0 and 4, retry 4 between 0 and 8. The picks shown are 0.6, 1.3, 0.9 and 5.2 seconds.">
@@ -411,7 +622,12 @@ The fix has two parts. **Exponential backoff** doubles the wait after each failu
 </figure>
 
 ```python
-def call_with_retries(fn, attempts=5, base=0.1, cap=10.0):
+class RetryableError(Exception):
+    # raised by the HTTP client on a 429, a 503 or a timeout
+    def __init__(self, retry_after=None):
+        self.retry_after = retry_after   # from Retry-After, if sent
+
+def call_with_retries(fn, attempts=5, base=1.0, cap=30.0):
     for attempt in range(attempts):
         try:
             return fn()
@@ -422,17 +638,15 @@ def call_with_retries(fn, attempts=5, base=0.1, cap=10.0):
             time.sleep(e.retry_after or random.uniform(0, backoff))
 ```
 
-Jitter is the hot-key lesson from the client's side. A thousand clients retrying at the same instant is a hot moment the way one bucket that every request touches is a hot key, and the cure is the same: spread the load out. If the server told us when to come back with `Retry-After`, we use that instead of guessing. For alice that's the 1 second her post-tweet bucket worked out in stage 2, and a real answer always beats a random one.
+If the server sent `Retry-After`, the client uses it instead of guessing. For Alice that's 1 second, worked out from her real bucket.
 
-Two rules keep retries from doing harm. Only retry requests that are safe to repeat. A `GET` is fine, but retrying a payment because the response was lost can charge someone twice unless the API supports idempotency keys. And only retry errors that can go away: a 429 or a 503 might succeed next time, but a 400 will fail the same way forever.
+Two rules keep retries safe. Only retry errors that can go away: a 400 means the request itself is wrong, and it will fail every time. And only retry requests that are safe to repeat. Retrying a read is fine. Retrying a payment whose response got lost might charge someone twice, unless the API lets the client attach an id that makes repeats harmless, called an idempotency key.
 
-Retries assume the failure is brief. Sometimes it isn't.
+## Stage 10 · A circuit breaker
 
-## Stage 9 · A circuit breaker
+Retries assume the failure is short. If the service is down for minutes, every request waits for a timeout, retries, and fails anyway, and the retries keep hitting a service that's trying to come back. At some point the client should just stop calling for a while.
 
-What if the service alice's app is calling is really down? Every request now waits for a timeout, retries a few times and fails anyway. Threads pile up waiting, and all those retries keep hammering a service that's trying to come back. At that point it's kinder to everyone to stop calling for a while.
-
-A **circuit breaker** does that. It wraps calls to one dependency and has three states:
+A circuit breaker does that. It wraps every call to one service and has three states:
 
 <figure class="wide">
 <svg class="fig" viewBox="0 0 640 228" role="img" aria-label="Circuit breaker states. Closed goes to open when failures reach the threshold. Open goes to half-open when the cooldown passes. Half-open goes to closed when the probe succeeds and back to open when it fails.">
@@ -455,9 +669,12 @@ A **circuit breaker** does that. It wraps calls to one dependency and has three 
 <figcaption>The three states of a circuit breaker. Only half-open lets a single test call decide which way to go.</figcaption>
 </figure>
 
-In the **closed** state calls go through as normal and the breaker counts failures. When failures reach a threshold, it **opens**. While open, every call fails immediately with an error of its own, without touching the network. After a cooldown it moves to **half-open** and lets a single call through as a probe. If the probe succeeds the service is back and the breaker closes. If it fails the breaker opens again for another cooldown.
+Closed is normal: calls go through, and the breaker counts failures in a row. After 5 failures it opens. While it's open, every call fails instantly without touching the network. After a 30-second cooldown it goes half-open and lets one probe call through. If the probe works, the breaker closes. If it fails, the breaker opens for another cooldown.
 
 ```python
+class CircuitOpen(Exception):
+    pass
+
 class CircuitBreaker:
     def __init__(self, threshold=5, cooldown=30.0,
                  clock=time.monotonic):
@@ -483,24 +700,22 @@ class CircuitBreaker:
         return result
 ```
 
-Look at it next to the token bucket and the two are close relatives. A rate limiter protects a service from its clients, and a circuit breaker is a client protecting a service from itself. While the breaker is open, it's a rate limiter whose bucket holds one token and refills once per cooldown: one probe is allowed, and everything else is rejected straight away.
+The point is failing fast. Instead of waiting 30 seconds for a timeout, the app gets an error in microseconds and can show cached data or a simpler page, and the service gets room to recover.
 
-Failing fast is the whole point. Instead of a thread waiting 30 seconds for a timeout, it gets an answer in microseconds and can do something useful with it: return a cached value, show a degraded page or report the error right away. Meanwhile the struggling service gets breathing room to recover.
+The breaker goes inside the retry loop. `CircuitOpen` isn't a `RetryableError`, so once the breaker opens, the loop gives up right away instead of retrying against a service it knows is down. Real breakers usually open on the failure rate over a recent window rather than failures in a row, and with many threads, only one thread should get to send the probe.
 
-This version counts consecutive failures, which is easy to follow but jumpy: five unlucky failures in a row open it even if thousands of calls just succeeded. Production breakers usually look at the failure rate over a recent window instead, and only once there's enough traffic to judge, say at least 20 calls. With threads there's one more detail. In half-open, many threads could see the state at once and all send a "single" probe, so the switch to half-open needs a lock and a flag that only one thread gets to claim.
-
-How do the breaker and the retries fit together? The breaker sits closest to the call, inside the retry loop, and `CircuitOpen` is not a retryable error. Once the breaker opens, the next retry fails immediately and the retry loop gives up instead of sleeping and trying again against a service we already know is down.
+The rate limiter was a service protecting itself from its clients. The circuit breaker is the same idea from the other side: a client choosing to back off before it's told to.
 
 ## What we left out
 
-Quotas measured in days or months, like 10,000 calls a month on a free plan, are a different system. A token bucket that refills over a month would lose its state to an expiry or a failover, so those counts belong in a durable database and get checked less precisely, often in batches. Limits on how many requests can run at once, rather than how many can start per second, protect a service better when request costs vary a lot. Netflix's work on adaptive concurrency limits goes as far as finding that number on its own from measured latency. And real attacks are handled before any of this, by DDoS protection at the edge.
+Monthly quotas, like 10,000 calls on a free plan, need durable storage instead of buckets that expire, so they're usually part of a separate billing system. Limits on how many requests can run at once protect a service better when some requests are far more expensive than others. And real attacks are handled at the edge, before requests reach any of this.
 
 ## Further reading
 
-- [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters), Stripe. The four kinds of limiter Stripe runs in production, with token buckets in Redis.
-- [Counting things, a lot of different things](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/), Cloudflare. The sliding window counter at Cloudflare's scale, and how close its estimate gets.
-- [Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/). Hash slots, hash tags and failover, straight from the source.
-- [RateLimit header fields](https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/), IETF draft. Where the response headers are heading.
-- [Exponential backoff and jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/), Marc Brooker. A simulation of why full jitter beats the alternatives.
+- [Scaling your API with rate limiters](https://stripe.com/blog/rate-limiters), Stripe. The four limiters Stripe runs in production, with token buckets in Redis.
+- [Counting things, a lot of different things](https://blog.cloudflare.com/counting-things-a-lot-of-different-things/), Cloudflare. The sliding window counter at Cloudflare's scale, and where the 0.003% comes from.
+- [Rate limits for the REST API](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), GitHub. A real API's limits and response headers.
+- [Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/). Hash slots, hash tags and failover.
+- [Exponential backoff and jitter](https://aws.amazon.com/blogs/architecture/exponential-backoff-and-jitter/), Marc Brooker. A simulation showing why full jitter works best.
 - [CircuitBreaker](https://martinfowler.com/bliki/CircuitBreaker.html), Martin Fowler. The short original description of the pattern.
-- [concurrency-limits](https://github.com/Netflix/concurrency-limits), Netflix. Adaptive limits on requests in flight, for when a fixed rate isn't enough.
+- [concurrency-limits](https://github.com/Netflix/concurrency-limits), Netflix. Limits on requests in flight that adjust themselves.

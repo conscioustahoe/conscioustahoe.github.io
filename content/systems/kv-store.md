@@ -114,7 +114,7 @@ def cleanup(self) -> int:
 
 Now cleanup costs O(k log n) for k expired keys and almost nothing when nothing is due. There's one catch, and that's what the `if` is for. A heap can't remove an arbitrary item, so when a key is overwritten its old pair stays behind, and the same happens when a key is deleted. When one of those stale pairs comes off the heap, the dict either doesn't have the key anymore or has it with a different deadline, so we skip it.
 
-Look at what we did with those stale pairs. We didn't remove them from the heap when the key changed, we skipped them later when they came off. That's lazy expiry again, applied to the heap itself, and it shows up whenever a structure can't cheaply delete from the middle. It shows up in the next two systems as well: the [LRU cache](@/systems/lru-cache.md#stage-2-entries-that-expire) expires entries the same way, and the [rate limiter](@/systems/rate-limiter.md#stage-1-the-token-bucket) adds tokens lazily instead of on a timer.
+Look at what we did with those stale pairs. We didn't remove them from the heap when the key changed, we skipped them later when they came off. That's lazy expiry again, applied to the heap itself, and it shows up whenever a structure can't cheaply delete from the middle. It shows up in the next two systems as well: the [LRU cache](@/systems/lru-cache.md#stage-2-entries-that-expire) expires entries the same way, and the [rate limiter](@/systems/rate-limiter.md#stage-2-the-token-bucket) adds tokens lazily instead of on a timer.
 
 So far one thread does everything. A real service has many.
 

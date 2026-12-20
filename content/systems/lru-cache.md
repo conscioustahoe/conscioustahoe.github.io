@@ -14,7 +14,7 @@ The one we end with sits in front of the product database of an online store, in
 
 Two facts shape everything that follows. Memory is small next to the data, so the cache always has to pick something to throw away, and every pick is a bet about the future. And the bookkeeping behind that bet isn't free. To know which entry was used least recently, every `get` has to record that it happened, so every read is also a write. If memory were unlimited, a cache would just be a dict. It isn't, so every stage chooses how much to pay for the bookkeeping. **Exact** bookkeeping always evicts precisely the entry its rule picks, but it costs memory, locks and work on every read. **Approximate** bookkeeping evicts an entry that's nearly as good for a fraction of the cost. We'll start exact, and by the end we'll see why almost every real cache settles for approximate.
 
-We'll follow one product, `product:7`, the whole way through. It's on the home page, so it's read thousands of times a second. We won't cover caches spread across many machines, like a Memcached or Redis cluster. The [rate limiter](@/systems/rate-limiter.md#stage-5-a-million-requests-a-second) covers the sharding problems those bring, and the end of the page says a word about the rest.
+We'll follow one product, `product:7`, the whole way through. It's on the home page, so it's read thousands of times a second. We won't cover caches spread across many machines, like a Memcached or Redis cluster. The [rate limiter](@/systems/rate-limiter.md#stage-6-a-million-requests-per-second) covers the sharding problems those bring, and the end of the page says a word about the rest.
 
 1. [An O(1) LRU cache](#stage-1-an-o-1-lru-cache): exact LRU with a dict and a doubly linked list.
 2. [Entries that expire](#stage-2-entries-that-expire): TTLs, and how eviction cleans up after them.
@@ -236,7 +236,7 @@ One honest note for Python. In CPython the global interpreter lock already lets 
 
 Redis takes the approximation even further. It doesn't keep a linked list at all. Each key stores the time it was last used, and when memory is full Redis samples five random keys and evicts the one used longest ago. That costs a few bytes per key instead of two pointers, and in practice it comes very close to true LRU.
 
-Notice that this is the same trick as the [KV store's sweeper](@/systems/kv-store.md#stage-3-thread-safety), which finds expired keys by checking 20 random ones. Instead of keeping an exact structure up to date on every operation, look at a few random keys when a decision is needed and act on what you find. Sampling is how an exact structure becomes an approximate one that costs almost nothing. And sharding by `hash(key) % 16` comes back in the [rate limiter](@/systems/rate-limiter.md#stage-3-many-threads), where buckets hash to a fixed set of locks and later to a fixed set of Redis slots.
+Notice that this is the same trick as the [KV store's sweeper](@/systems/kv-store.md#stage-3-thread-safety), which finds expired keys by checking 20 random ones. Instead of keeping an exact structure up to date on every operation, look at a few random keys when a decision is needed and act on what you find. Sampling is how an exact structure becomes an approximate one that costs almost nothing. And sharding by `hash(key) % 16` comes back in the [rate limiter](@/systems/rate-limiter.md#stage-4-many-threads), where buckets hash to a fixed set of locks and later to a fixed set of Redis slots.
 
 So far the rule has always been LRU. It isn't always the right rule.
 
@@ -362,7 +362,7 @@ The fix is to let only one of them do the load. We keep a dict of keys being loa
 
 Notice that nobody holds the cache's lock while the database query runs. The query can take milliseconds, and holding a shard's lock that long would stall every other key in the shard. The lock is taken only to check the cache and later to insert the result.
 
-A stampede is the [rate limiter's](@/systems/rate-limiter.md#stage-5-a-million-requests-a-second) hot key in a different coat: everyone on one key at one moment. The rate limiter's other cure works here too. Entries that were cached at the same moment with the same TTL also expire at the same moment, so we add a little random jitter to each TTL, the same way [retries add jitter](@/systems/rate-limiter.md#stage-8-retries-with-backoff) to their waits so they don't arrive together.
+A stampede is the [rate limiter's](@/systems/rate-limiter.md#stage-6-a-million-requests-per-second) hot key in a different coat: everyone on one key at one moment. The rate limiter's other cure works here too. Entries that were cached at the same moment with the same TTL also expire at the same moment, so we add a little random jitter to each TTL, the same way [retries add jitter](@/systems/rate-limiter.md#stage-9-retries-with-backoff) to their waits so they don't arrive together.
 
 There's one more race, and it's a subtle one. Thread A misses on `product:7` and starts loading. It reads the old price from the database, but before it puts it in the cache, thread B calls `put` with a new price, which updates the database and then the cache. Now A finishes and puts the old price it read into the cache, right over B's new one. The cache disagrees with the database until the entry expires.
 
