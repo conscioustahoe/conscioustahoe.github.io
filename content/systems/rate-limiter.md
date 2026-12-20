@@ -641,11 +641,40 @@ The [LRU cache](@/systems/lru-cache.md#stage-3-many-threads) split itself into s
 
 ## Stage 5 · Many servers
 
-One server can't handle a million requests per second. Say one server can handle 50,000. Then we need 1,000,000 / 50,000 = 20 of them, with a load balancer in front spreading requests across them.
+One server can't handle a million requests per second, so the service runs on many. Let's lay out the pieces in the order a request meets them.
 
-Which servers run the limiter? Requests to a service usually pass through an *API gateway* first. A gateway is a server that checks the API key and forwards the request to the app servers, which do the real work. If the limiter runs in the gateway, a rejected request never reaches an app server or the database. So we run 20 gateways, each with the stage 4 limiter.
+Requests to a service usually pass through an *API gateway* first. A gateway is a server that checks the API key and forwards the request to the app servers, which do the real work. That's where the limiter belongs, because a request rejected at the gateway never reaches an app server or the database. Say one gateway can check 50,000 requests per second. Then we need 1,000,000 / 50,000 = 20 gateways. They're identical copies, running the same code with the same settings, and each one runs the stage 4 limiter.
+
+In front of them sits a *load balancer*. The service has one public address, and the load balancer answers it and hands each request to one of the 20 gateways. It doesn't look at who is calling. It picks a gateway by a simple rule, like taking turns or choosing the one with the fewest open requests, so that the work is spread evenly. Since every gateway can handle every request, any choice is fine. The load balancer is usually two or more machines sharing that one address, so that one of them dying doesn't take the service down, but to the clients and the gateways it looks like a single box:
+
+<figure class="wide">
+<svg class="fig" viewBox="0 0 640 226" role="img" aria-label="A request goes from the clients to the load balancer, which hands it to any one of 20 identical API gateways. Each gateway checks the API key and runs the rate limiter, then forwards allowed requests to the app servers, which use the database.">
+<defs><marker id="rs5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="dhead"/></marker></defs>
+<rect x="0" y="74" width="90" height="72" class="node"/><text x="45" y="94" class="ntitle sm" text-anchor="middle">clients</text><text x="45" y="112" class="dmono" text-anchor="middle">alice</text><text x="45" y="128" class="dmono" text-anchor="middle">bob …</text>
+<line x1="92" y1="110" x2="126" y2="110" class="dedge" marker-end="url(#rs5)"/>
+<rect x="130" y="86" width="112" height="48" class="node store"/><text x="186" y="106" class="ntitle sm" text-anchor="middle">load</text><text x="186" y="123" class="ntitle sm" text-anchor="middle">balancer</text>
+<text x="186" y="160" class="elab" text-anchor="middle">picks any gateway</text>
+<text x="365" y="14" class="elab" text-anchor="middle">20 identical copies</text>
+<rect x="290" y="24" width="150" height="40" class="node"/><text x="365" y="41" class="ntitle sm" text-anchor="middle">gateway 1</text><text x="365" y="57" class="nline sm" text-anchor="middle">key check, limiter</text>
+<line x1="244" y1="110" x2="286" y2="44" class="dedge" marker-end="url(#rs5)"/>
+<line x1="442" y1="44" x2="496" y2="110" class="dedge" marker-end="url(#rs5)"/>
+<rect x="290" y="84" width="150" height="40" class="node"/><text x="365" y="101" class="ntitle sm" text-anchor="middle">gateway 2</text><text x="365" y="117" class="nline sm" text-anchor="middle">key check, limiter</text>
+<line x1="244" y1="110" x2="286" y2="104" class="dedge" marker-end="url(#rs5)"/>
+<line x1="442" y1="104" x2="496" y2="110" class="dedge" marker-end="url(#rs5)"/>
+<rect x="290" y="176" width="150" height="40" class="node"/><text x="365" y="193" class="ntitle sm" text-anchor="middle">gateway 20</text><text x="365" y="209" class="nline sm" text-anchor="middle">key check, limiter</text>
+<line x1="244" y1="110" x2="286" y2="196" class="dedge" marker-end="url(#rs5)"/>
+<line x1="442" y1="196" x2="496" y2="118" class="dedge" marker-end="url(#rs5)"/>
+<text x="365" y="150" class="tick" text-anchor="middle">⋮</text>
+<rect x="500" y="86" width="130" height="40" class="node"/><text x="565" y="111" class="ntitle sm" text-anchor="middle">app servers</text>
+<line x1="565" y1="128" x2="565" y2="168" class="dedge" marker-end="url(#rs5)"/>
+<rect x="500" y="172" width="130" height="40" class="node"/><text x="565" y="197" class="ntitle sm" text-anchor="middle">database</text>
+</svg>
+<figcaption>The order a request takes. The load balancer spreads requests over 20 identical gateways without looking at who sent them, so Alice&#39;s three requests in a group usually go to three different gateways.</figcaption>
+</figure>
 
 And now the limiter is broken again. Each gateway keeps its buckets in its own memory, and the load balancer spreads Alice's requests across all 20 gateways. So she has 20 buckets, each holding 3 tokens and earning one every 10 seconds. She sends 3 requests every 10 seconds. Each one most likely lands on a different gateway whose bucket still has tokens, so nearly all of them get through. Her limit is effectively 20 times what we set. This is the local side of our trade-off failing: each gateway only knows what it saw.
+
+Couldn't the load balancer send all of Alice's requests to the same gateway? It could hash her API key to pick one, the way stage 4 hashed clients to shards, and then the bucket in that gateway's memory would be her only one. But then the load balancer has to read every request to find the key, which makes it slower. A client much busier than Alice would overload its one gateway while the others sat idle. And whenever a gateway dies or a new one is added, the clients that move to another gateway start again with full buckets. So we keep the load balancer simple, let it pick any gateway, and share the buckets instead.
 
 So Alice's bucket has to be shared. We'll keep the buckets in Redis, an in-memory database that every gateway can reach over the network. Redis has a type called a *hash*: one key holding a few named fields. Alice's bucket becomes the key `bucket:alice`, with the fields `tokens` and `last`.
 
