@@ -253,7 +253,7 @@ What did we give up? Each shard evicts its own least recently used entry, which 
 
 In CPython the global interpreter lock already lets only one thread run Python code at a time, so here shards cut down the waiting but don't make anything run in parallel. In free-threaded Python, Go or Java, the shards really do run side by side. The locks are needed either way, because a thread can be switched out halfway through `_unlink`.
 
-Redis goes even further toward approximate. It keeps no linked list at all. Each key stores when it was last used, and when memory is full Redis picks five random keys and evicts the one used longest ago. That's a few bytes per key instead of two pointers, and it comes very close to true LRU. The [KV store's sweeper](@/systems/kv-store.md#stage-3-thread-safety) finds expired keys the same way, by checking a few random keys instead of keeping an exact structure. And hashing keys to shards comes back in the [rate limiter](@/systems/rate-limiter.md#stage-4-many-threads), where buckets hash to a fixed set of locks.
+Redis goes even further toward approximate. It keeps no linked list at all. Each key stores when it was last used, and when memory is full Redis picks five random keys and evicts the one used longest ago. That's a few bytes per key instead of two pointers, and it comes very close to true LRU. Redis finds expired keys the same way, as the [KV store](@/systems/kv-store.md#stage-3-thread-safety) describes, by checking a few random keys instead of keeping an exact structure. And hashing keys to shards comes back in the [rate limiter](@/systems/rate-limiter.md#stage-4-many-threads), where buckets hash to a fixed set of locks.
 
 ## Stage 4 · When LRU is the wrong bet
 
