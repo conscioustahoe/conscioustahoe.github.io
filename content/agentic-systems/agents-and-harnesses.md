@@ -118,6 +118,8 @@ A tool is a function plus a description the model reads: a name, what it does, a
 - **Results made for reading.** A summary with the key lines, not a raw dump, as the last page showed with `trim`.
 - **Errors that say what to do.** "No service called `checkut`; did you mean `checkout`?" lets the model fix its own mistake on the next step.
 
+The tempting shortcut is one powerful tool, like `run_sql(query)` against the production database. It looks like it gives the model everything, and it causes three problems. Access control has to hold for whatever query the model writes, which is very hard to get right. One careless query can load a database that may already be in trouble. And a query that returns 10,000 rows floods the window. A small set of tools shaped around the things in our domain, like `get_deploy(id)` and `list_deploys(service, start, end)`, avoids all three: each tool can read only what it's meant to, its permissions live inside it, and its results come back small and in the same shape every time.
+
 Writing tools for every agent separately gets old quickly. The *Model Context Protocol*, or *MCP*, is a standard way to offer tools to any agent. A program called an *MCP server* lists its tools with their descriptions and runs them when asked. An agent that speaks MCP can connect to it and use those tools without knowing how they work:
 
 <figure class="wide">
@@ -139,7 +141,7 @@ Writing tools for every agent separately gets old quickly. The *Model Context Pr
 <figcaption>With MCP, each team publishes its tools once, and any agent can connect to them.</figcaption>
 </figure>
 
-So the logs team can publish one MCP server for searching logs, and every agent in the company can use it. The catch is that an MCP server's descriptions and results go straight into the agent's window. A server we didn't write is text we didn't write, and section 5 is about what that text can do.
+So the logs team can publish one MCP server for searching logs, and every agent in the company can use it. That server should be written for agents. Converting an existing REST API into MCP tools automatically tends to produce hundreds of tools with confusing parameters, made for developers who read documentation, and the model gets lost among them. The catch is that an MCP server's descriptions and results go straight into the agent's window. A server we didn't write is text we didn't write, and section 5 is about what that text can do.
 
 ## 3 · The harness
 

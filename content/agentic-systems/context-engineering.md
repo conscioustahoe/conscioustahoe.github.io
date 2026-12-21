@@ -215,6 +215,8 @@ The system prompt, the tools and the examples are the same in all 10 calls, so t
 
 Small things break this. A timestamp in the first line of the system prompt, like `current time: 14:07:31`, makes every call different from its first line, so nothing is ever reused. Adding or removing a tool in the middle of an investigation changes the start too. And so does editing an old result in the history, which matters for the next section: we shrink results when they come in, not later.
 
+There's a second kind of cache with a similar name. A *semantic cache* stores whole answers, keyed by the question's [embedding](@/agentic-systems/llm-fundamentals.md#3-embeddings). When a new question lands close enough to an old one, it returns the old answer without calling the model at all. For a support bot that hears "where's my order?" a thousand ways a day, that saves most of the calls. For us it's dangerous: "checkout errors jumped at 14:05" and "checkout errors jumped at 15:05" sit right next to each other in embedding space, and they're different incidents with different causes. Close in meaning isn't the same question, so a semantic cache only suits questions whose answers don't depend on the details, and ours do.
+
 ## 5 · Shrinking
 
 The cheapest token is one that never goes in. The first place to shrink is the tool result, before it joins the history. A log search that returns 200 lines doesn't need to show all 200:
@@ -269,6 +271,8 @@ The model remembers nothing between calls, but the system can. *Memory* is anyth
 Within one investigation, the simplest memory is a notes file. Every few calls the model updates it: "deploy 4812 at 14:03 changed the connection pool size. Database latency flat from 13:50 to 14:10. Next: compare pool settings before and after." Unlike the history, the notes are rewritten, not appended, so they stay short and always say the current state. They also survive a summarized handoff whole.
 
 Across investigations, memory is what makes the 50th incident easier than the 1st. After each one we can store the cause and the evidence that found it, and the next investigation can fetch the ones that look similar, by the same retrieval as section 3.
+
+Who writes a memory matters as much as what's in it. There are three options. The model can decide, by calling a `remember` tool when it finds something worth keeping; it sees what matters, but it may also save its own wrong guesses. Our code can write it when the fact is known for certain, like the confirmed cause from the postmortem rather than the agent's diagnosis. Or a background job can read each finished investigation afterwards and pull out what's worth keeping, which adds nothing to the time the on-call engineer waits. For our assistant, the cause comes from code and the lessons from the background job: deterministic where we can.
 
 Memory is context too, with the same rules. Our code decides what's loaded, it costs tokens on every call it's in, and it can be wrong. A note that says "checkout errors are usually the database" will steer every future investigation towards the database. So memories need a date, and the source they came from.
 
