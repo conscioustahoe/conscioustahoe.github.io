@@ -803,10 +803,6 @@ Looking back, almost every decision was about when to do the work:
 
 Most rows keep the caller fast and push the rest to a moment when nobody is waiting. Sorted keys are the exception, moving work onto writes because scans are what someone is waiting on. The choice always comes down to who is waiting, and for how long.
 
-## What we left out
-
-When two transactions write the same key, the last commit wins, and catching that takes optimistic concurrency. Keeping a copy of the store on another machine is replication, and the log from stage 8 gets us most of the way, since a replica can replay the same records in the same order. Data bigger than memory needs the data itself to live on disk, which is what Bitcask and LSM trees do. And a store other processes can talk to needs a network protocol, like Redis's.
-
 ## Further reading
 
 - [EXPIRE](https://redis.io/docs/latest/commands/expire/), Redis. How Redis expires keys, including its random sampling.

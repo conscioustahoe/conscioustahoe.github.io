@@ -937,10 +937,6 @@ The point is failing fast. Instead of waiting for a timeout, Alice's client gets
 
 The rate limiter was the service protecting itself from its clients. The circuit breaker is the same idea from the other side: a client holding itself back before it's told to.
 
-## What we left out
-
-Monthly quotas, like 10,000 requests a month on a free plan, need durable storage and accurate counts instead of buckets that expire, so they usually belong to the billing system. Some services also limit how many requests a client can have in flight at once, which protects a service better than a rate when some requests are far more expensive than others. And floods from thousands of machines are stopped before they reach the gateways, by DDoS protection at the edge of the network.
-
 ## Further reading
 
 - [Designing Data-Intensive Applications](https://dataintensive.net/), Martin Kleppmann. Chapter 1's way of describing load and performance is the frame for this page.

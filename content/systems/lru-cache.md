@@ -588,10 +588,6 @@ Every decision on this page was a choice between exact and approximate bookkeepi
 
 Exactness is spent only where being wrong would hurt: on the value we hand back. Everywhere else the cache settles for approximate, and gets speed and memory in return.
 
-## What we left out
-
-A cache shared by many servers, like Memcached or a Redis cluster, has to be split across machines, which brings consistent hashing and hot keys, the same problems the [rate limiter](@/systems/rate-limiter.md#stage-6-a-million-requests-per-second) meets. Caching misses, so that repeated reads of an item that doesn't exist don't reach the database every time, is called negative caching. When other services write to the database directly, the cache has to be told, often by streaming the database's change log to it. And real caches usually budget bytes rather than entries, because one item can be a thousand times bigger than another.
-
 ## Further reading
 
 - [An O(1) algorithm for implementing the LFU cache eviction scheme](http://dhruvbird.com/lfu.pdf), Shah, Mitra and Matani. The count-bucket structure from stage 4, in six pages.
