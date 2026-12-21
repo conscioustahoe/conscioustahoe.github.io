@@ -424,6 +424,10 @@ Every decision was a choice between exact and approximate:
 
 The only error in the counts is Space-Saving's, and it has a hard limit: at most 3,600 views per video per hour, against a 10th place of about 1,000,000.
 
+## What we left out
+
+Trending lists usually weigh recent views more than old ones, so a video rising now beats one that peaked 50 minutes ago; that's a decayed count rather than a plain window. Real services also filter out fake views before counting. Lists per country or per category multiply the work, but each is the same design keyed by `(country, video)`. And keeping exact view counts for every video, for the number under each video, is a job for a storage system, not this one.
+
 ## Further reading
 
 - [Efficient Computation of Frequent and Top-k Elements in Data Streams](https://www.cs.ucsb.edu/sites/default/files/documents/2005-23.pdf), Metwally, Agrawal and El Abbadi. The Space-Saving paper, with the stream-summary structure.

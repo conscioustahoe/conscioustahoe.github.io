@@ -827,6 +827,10 @@ Every piece moves work between writing and reading:
 
 The B-tree makes the opposite choice at almost every row: it does the work at write time, finding the one right place for each record, so that a read never has to look in more than one.
 
+## What we left out
+
+Tables are usually compressed block by block, and recently read blocks are kept in a cache in memory. Analytics queries, like "the average age of users in every city", read one field from every record, and storing data column by column instead of record by record makes those much faster; that's a page of its own. Full-text search and maps need indexes of their own kinds. And spreading the data over many machines, with copies on each, is a different job from storing it on one.
+
 ## Further reading
 
 - [Designing Data-Intensive Applications](https://dataintensive.net/), Kleppmann. Chapter 3 covers the ideas on this page in about this order, and more on column storage.

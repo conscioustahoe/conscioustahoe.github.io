@@ -469,6 +469,10 @@ The model may follow it. That's *prompt injection*, named by Simon Willison in 2
 
 Read down the last column and the rule from the opening appears: wherever the model's unpredictability can hurt us, deterministic code takes over.
 
+## What we left out
+
+How training works in detail, and the transformer's other parts. Running models on our own machines, and making them smaller and faster. Images and audio, which models now read as tokens too. And choosing between models, which mostly comes down to quality against cost and speed: try the smaller, cheaper one first, and measure, which is what the evals page is about.
+
 ## Further reading
 
 - [Large Language Models explained briefly](https://www.youtube.com/watch?v=LPZh9BOjkQs), 3Blue1Brown. The whole pipeline in eight minutes.
