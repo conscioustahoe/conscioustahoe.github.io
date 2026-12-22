@@ -273,3 +273,24 @@ svg.fig .elab { fill: var(--muted); font-size: 11px; font-style: italic; }
 
   .topbar { flex-direction: column; gap: 4px; margin-bottom: 48px; }
 }
+
+/* Flashcards: an answer hidden behind a button */
+.article__body details.answer { margin: -0.2em 0 2.2em; }
+.article__body details.answer > summary {
+  display: inline-block;
+  list-style: none;
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 13px;
+  color: var(--accent);
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  padding: 3px 10px;
+}
+.article__body details.answer > summary::-webkit-details-marker { display: none; }
+.article__body details.answer > summary:hover { border-color: var(--accent); }
+.article__body details.answer .hide { display: none; }
+.article__body details.answer[open] .show { display: none; }
+.article__body details.answer[open] .hide { display: inline; }
+.article__body details.answer[open] > summary { margin-bottom: 1em; }
+.article__body details.answer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
