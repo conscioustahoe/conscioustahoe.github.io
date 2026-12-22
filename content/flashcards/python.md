@@ -31,7 +31,7 @@ print(a[-2:], a[::-1][:2], a[1:4:2])
 [4, 5] [5, 4] [2, 4]
 ```
 
-`[start:stop:step]`; stop is excluded, and a negative step walks backwards.
+`a[-2:]` starts two from the end and runs to the end. `a[::-1]` is a reversed copy, so its first two items are 5 and 4. `a[1:4:2]` takes indexes 1 and 3: the stop is excluded, and the step is 2.
 
 </details>
 
@@ -49,7 +49,7 @@ print(a, b)
 [1, 2, 3] None
 ```
 
-`list.sort()` sorts in place and returns `None`. `sorted(a)` returns a new list.
+`sort()` changes `a` itself and returns `None`, so `b` is `None`. Use `sorted(a)` when you want a new list back.
 
 </details>
 
@@ -67,7 +67,7 @@ print(grid)
 [[1, 0, 0], [1, 0, 0], [1, 0, 0]]
 ```
 
-The outer `* 3` repeats the same inner list three times. Build rows separately: `[[0] * 3 for _ in range(3)]`.
+`[0] * 3` builds one row, and the outer `* 3` copies the *reference* to it three times. All three rows are the same list, so one change shows in all of them. Build rows separately: `[[0] * 3 for _ in range(3)]`.
 
 </details>
 
@@ -85,7 +85,7 @@ print(first, rest, init, last)
 1 [2, 3] ['a', 'b'] c
 ```
 
-A starred name collects what's left over, always as a list.
+Plain names take one item each from their end, and the starred name takes whatever is left, always as a list. So `rest` is `[2, 3]`; from `"abc"`, `init` is `['a', 'b']` and `last` is `'c'`.
 
 </details>
 
@@ -105,7 +105,7 @@ print(a)
 [0, 1, 2, [3], 4]
 ```
 
-`append` adds one item, even a list; `extend` adds each item of an iterable.
+`append([3])` adds the list as a single item, so `[3]` appears nested. `extend([4])` adds each item, so `4` appears flat. `insert(0, 0)` puts 0 at the front.
 
 </details>
 
@@ -121,7 +121,7 @@ print([1, 2] < [1, 2, 0], (1, "b") < (1, "c"), [] or "empty")
 True True empty
 ```
 
-Sequences compare item by item, and a shorter prefix is smaller. `or` returns the first truthy operand.
+Lists compare item by item, and `[1, 2]` runs out first: a shorter prefix is smaller. The tuples tie on 1, so `"b" < "c"` decides. `[]` is falsy, so `or` returns its right side.
 
 </details>
 
@@ -140,7 +140,7 @@ print(d.get("b"), d.get("b", 0), d.setdefault("b", []), d)
 None 0 [] {'a': 1, 'b': []}
 ```
 
-`get` never inserts. `setdefault` inserts the default if the key is missing, and returns the value.
+`get("b")` returns `None` and `get("b", 0)` returns 0, and neither inserts anything. `setdefault` finds `"b"` missing, inserts `[]` and returns it, so the dict printed last has `"b"`.
 
 </details>
 
@@ -160,7 +160,7 @@ print(list(d))
 ['a', 'c', 'b']
 ```
 
-Dicts keep insertion order. A deleted and re-added key goes to the end; updating an existing key doesn't move it.
+Dicts keep insertion order. Deleting `"b"` removes it, and setting it again adds it at the end: a, c, b. Changing the value of an existing key wouldn't move it.
 
 </details>
 
@@ -178,7 +178,7 @@ print(x | y, {**y, **x})
 {'a': 1, 'b': 3} {'b': 2, 'a': 1}
 ```
 
-On a clash, the right-hand side wins.
+`x | y` starts from `x` and overwrites with `y`, so `"b"` is 3. `{**y, **x}` starts from `y` and overwrites with `x`, so `"b"` is 2, and keys keep the order they first appeared in.
 
 </details>
 
@@ -197,7 +197,7 @@ none
 KeyError: 'k'
 ```
 
-`pop` with a default never raises; without one, a missing key raises `KeyError`.
+With a default, `pop` returns it when the key is missing, so it prints `none`. Without one, a missing key raises `KeyError`.
 
 </details>
 
@@ -214,7 +214,7 @@ print(a & b, a | b, a - b, a ^ b)
 {2, 3} {1, 2, 3, 4} {1} {1, 4}
 ```
 
-Intersection, union, difference and symmetric difference (in exactly one).
+`&` keeps items in both sets, `|` items in either, `-` items in `a` but not `b`, and `^` items in exactly one of them.
 
 </details>
 
@@ -237,6 +237,8 @@ It prints:
 {'red': ['ann', 'cy'], 'blue': ['bo']}
 ```
 
+`defaultdict(list)` creates an empty list the first time a team is seen, so the loop can append without checking first.
+
 </details>
 
 **13.** What does this print?
@@ -254,7 +256,7 @@ b
 [('b', 2), ('a', 1)]
 ```
 
-Iterating a dict gives its keys; `items()` gives `(key, value)` pairs.
+`max(d, key=d.get)` loops over the keys and compares their values, so it returns `"b"`, the key with the biggest value. `items()` gives `(key, value)` pairs, and sorting by `-value` puts the larger value first.
 
 </details>
 
@@ -273,7 +275,7 @@ print(s.split(), s.split(" "))
 ['a', 'b'] ['', 'a', '', 'b', '']
 ```
 
-With no argument, `split` splits on runs of whitespace and drops empty strings. With a separator, every separator splits, so empty strings appear.
+With no argument, `split` treats any run of whitespace as one separator and ignores it at the ends. With `" "`, every single space splits, so the leading, doubled and trailing spaces leave empty strings.
 
 </details>
 
@@ -289,7 +291,7 @@ print("-".join(["a", "b"]), "x".join("abc"))
 a-b axbxc
 ```
 
-`join` takes any iterable of strings; a string is an iterable of characters.
+`join` puts the separator between items. `"x".join("abc")` loops over the string's characters, so `x` goes between `a`, `b` and `c`.
 
 </details>
 
@@ -307,7 +309,7 @@ print("a.b.c".rsplit(".", 1))
 ['a.b', 'c']
 ```
 
-`partition` always returns three parts, split at the first separator. `rsplit(sep, 1)` splits once, from the right.
+`partition` splits at the first `=` only and always returns three parts: before, the separator, after. `rsplit(".", 1)` splits once, starting from the right, so only the last dot counts.
 
 </details>
 
@@ -325,7 +327,7 @@ hi c
 True
 ```
 
-`strip(chars)` removes any of those characters from both ends; `removeprefix` removes one exact prefix.
+`strip("x")` removes `x` characters from both ends until it meets something else. `removeprefix("ab")` removes that exact prefix once, leaving `"c"`. `strip()` with no argument removes whitespace, `\n` included.
 
 </details>
 
@@ -342,7 +344,7 @@ print(f"{x:.2f}|{7:>3}|{7:03}|{1234567:,}|{'ab':<4}|")
 3.14|  7|007|1,234,567|ab  |
 ```
 
-Two decimals, right-aligned in 3, zero-padded to 3, thousands separators, left-aligned in 4.
+`.2f` rounds to two decimals. `>3` right-aligns in a width of 3, `03` pads with zeros to a width of 3, `,` adds thousands separators, and `<4` left-aligns in a width of 4.
 
 </details>
 
@@ -360,7 +362,7 @@ print("abc".find("z"), "abc".index("c"))
 ValueError: substring not found
 ```
 
-`find` returns -1 when it fails; `index` raises `ValueError`.
+`find` returns -1 because `"z"` isn't there, and `"c"` is at index 2. `index` does the same search, but raises `ValueError` instead of returning -1.
 
 </details>
 
@@ -377,7 +379,7 @@ s[0] = "z"
 TypeError: 'str' object does not support item assignment
 ```
 
-Strings are immutable. Build a new one: `"z" + s[1:]`.
+Strings are immutable, so assigning to an index raises `TypeError`. Build a new string instead: `"z" + s[1:]`.
 
 </details>
 
@@ -398,7 +400,7 @@ print(c.most_common(2), c["z"])
 [('a', 3), ('n', 2)] 0
 ```
 
-A missing key counts as 0 and isn't inserted.
+"banana" has three a's, two n's and one b, and `most_common(2)` returns the top two. A missing key reads as 0, and isn't added.
 
 </details>
 
@@ -417,7 +419,7 @@ print(a - b, a + b)
 Counter({'a': 2}) Counter({'a': 4, 'b': 3})
 ```
 
-Subtraction drops counts that reach zero or below.
+`a - b` subtracts per key: `a` becomes 3 − 1 = 2, and `b` becomes 1 − 2 = −1, which is dropped, since subtraction keeps only positive counts. `a + b` adds per key.
 
 </details>
 
@@ -438,7 +440,7 @@ print(q)
 deque([0, 2, 3], maxlen=3)
 ```
 
-A full deque with `maxlen` drops an item from the opposite end.
+The deque holds at most 3. `append(4)` adds on the right and drops 1 from the left: `[2, 3, 4]`. `appendleft(0)` adds on the left and drops 4 from the right: `[0, 2, 3]`.
 
 </details>
 
@@ -458,7 +460,7 @@ print(list(q))
 [4, 1, 2, 3]
 ```
 
-`rotate(1)` moves the last item to the front.
+`rotate(1)` shifts everything one step to the right, so the last item wraps around to the front. `rotate(-1)` goes the other way.
 
 </details>
 
@@ -478,7 +480,7 @@ print(d["b"], dict(d))
 0 {'a': 1, 'b': 0}
 ```
 
-Reading a missing key from a `defaultdict` inserts it. Use `"b" in d` to check without inserting.
+`d["a"] += 1` reads 0 for the missing key, then stores 1. Reading `d["b"]` also creates it, with 0, so the dict ends up with both keys. Use `"b" in d` to check without inserting.
 
 </details>
 
@@ -501,7 +503,7 @@ It prints:
 b ['c', 'a']
 ```
 
-That's an LRU cache's two moves. `popitem()` with no argument removes the newest.
+`move_to_end` marks a key as the most recent by moving it to the back. `popitem(last=False)` removes from the front: the least recently used. Those are an LRU cache's two moves.
 
 </details>
 
@@ -524,7 +526,7 @@ print(h[0], heapq.heappop(h), heapq.heappop(h))
 1 1 2
 ```
 
-`heapq` is a min-heap on a plain list; `h[0]` is the smallest.
+`heapify` arranges the list so the smallest item is at `h[0]`. After pushing 2, pops come out smallest first: 1, then 2. The rest of the list isn't sorted, only arranged as a heap.
 
 </details>
 
@@ -545,7 +547,7 @@ print(-h[0])
 7
 ```
 
-There's no max-heap: push negated values, and negate again on the way out.
+`heapq` only has a min-heap. Pushing −3, −7 and −5 puts −7 on top, and negating it again gives 7, the largest original value.
 
 </details>
 
@@ -566,7 +568,7 @@ print(heapq.heappop(h))
 (1, 'a')
 ```
 
-Tuples compare item by item, so the second item breaks ties.
+Both tuples have priority 1, so Python compares their second items, and `"a" < "b"`.
 
 </details>
 
@@ -586,7 +588,7 @@ heapq.heappush(h, (1, {"y": 2}))
 TypeError: '<' not supported between instances of 'dict' and 'dict'
 ```
 
-On a tie, Python compares the dicts, which can't be ordered. Add a counter as the tie-breaker: `(priority, next(counter), item)`.
+The priorities tie, so Python compares the dicts next, and dicts have no order. Add a counter as a tie-breaker so the items are never compared: `(priority, next(counter), item)`.
 
 </details>
 
@@ -604,7 +606,7 @@ print(heapq.nlargest(2, [5, 1, 9, 3]), heapq.nsmallest(2, "dbca"))
 [9, 5] ['a', 'b']
 ```
 
-Both take a `key=` too.
+`nlargest(2, ...)` gives the two biggest, biggest first. `nsmallest(2, "dbca")` loops over the characters and gives the two smallest, `a` and `b`. Both take a `key=` too.
 
 </details>
 
@@ -628,7 +630,7 @@ It prints:
 [('a', 2), ('cat', 2)]
 ```
 
-Negate the count so the biggest comes first, then the word itself breaks ties. `sorted(...)[:k]` works too, at O(n log n).
+The key `(-count, word)` sorts by count, biggest first, then alphabetically. Here `the`, `cat` and `a` all appear twice, so `a` and `cat` win on the alphabet. `sorted(...)[:k]` works too, at O(n log n).
 
 </details>
 
@@ -651,7 +653,7 @@ print(bisect_left(a, 5), bisect_right(a, 99))
 0 4
 ```
 
-`bisect_left` gives the first index where the value could go, before any equal items; `bisect_right` goes after them.
+`bisect_left(a, 20)` is 1, the index of the first 20; `bisect_right(a, 20)` is 3, just after the last one. 5 would go at the front, index 0, and 99 at the end, index 4.
 
 </details>
 
@@ -671,7 +673,7 @@ print(a)
 [1, 2, 3]
 ```
 
-The search is O(log n), but inserting shifts items: O(n).
+`insort` finds the spot with a binary search, then inserts there. The search is O(log n), but inserting shifts every item after it: O(n).
 
 </details>
 
@@ -695,7 +697,7 @@ It prints:
 a None
 ```
 
-The same lookup answers a balance at a moment or a versioned key's value.
+`bisect_right(times, t)` counts the times at or before `t`, so 1 less is the index of the last of them. For 20 that's index 0, `"a"`; for 5 it's −1, so there's no value yet.
 
 </details>
 
@@ -716,6 +718,8 @@ It prints:
 3
 ```
 
+`bisect_right(a, 5)` is 4, the number of items at or below 5. `bisect_left(a, 3)` is 1, the number below 3. The difference, 3, counts the items from 3 to 5: 3, 3 and 5.
+
 </details>
 
 **37.** What does this print?
@@ -733,7 +737,7 @@ print(bisect_left(a, 3, key=lambda p: p[1]))
 1
 ```
 
-`key=` arrived in Python 3.10. The value you search for is compared with `key(item)`, so pass the bare 3, not a tuple.
+The key turns the list into `[1, 5]`, and 3 would go between them, at index 1. The value you search for is compared with `key(item)`, so pass the bare 3, not a tuple. `key=` needs Python 3.10 or later.
 
 </details>
 
@@ -752,7 +756,7 @@ print(sorted(names), sorted(names, key=str.lower))
 ['C', 'a', 'b'] ['a', 'b', 'C']
 ```
 
-Uppercase letters sort before lowercase ones.
+Strings compare by character code, and every uppercase letter comes before every lowercase one, so `"C"` sorts first. With `key=str.lower`, they compare as `"b"`, `"c"` and `"a"`.
 
 </details>
 
@@ -769,7 +773,7 @@ print(sorted(people, key=lambda p: (-p[1], p[0])))
 [('bo', 30), ('cy', 30), ('al', 25)]
 ```
 
-Age descending, then name ascending. Negating only works for numbers.
+The key is `(-age, name)`: older first, because of the minus, then names in order for the two people aged 30. Negating only works for numbers.
 
 </details>
 
@@ -788,7 +792,7 @@ print(rows)
 [('bo', 30), ('cy', 30), ('al', 25)]
 ```
 
-Sorting is stable, so sorting by the minor key first, then the major one, mixes directions for any type.
+Sorting is stable: items that tie keep their current order. Sorting by name first, then by age descending, leaves the two 30-year-olds in name order. This mixes directions for any type, even strings.
 
 </details>
 
@@ -807,7 +811,7 @@ print(sorted(names, key=lambda s: (s[0], int(s[1:]))))
 ['a1', 't2', 't10']
 ```
 
-Strings sort character by character, so `"t10" < "t2"`. Parse the number to sort it as a number.
+Plain sorting compares strings character by character, and `"1" < "2"`, so `"t10"` comes before `"t2"`. The key separates the letter and turns the rest into a number, so 2 comes before 10.
 
 </details>
 
@@ -831,7 +835,7 @@ It prints:
 34330
 ```
 
-`cmp_to_key` turns an old-style compare function into a key.
+Comparing `a + b` with `b + a` decides which order gives the bigger number: `"34" + "3"` beats `"3" + "34"`. `cmp_to_key` turns that old-style compare function into a key.
 
 </details>
 
@@ -847,7 +851,7 @@ print(sorted({"b": 1, "a": 2}), min([], default=0), max("abc"))
 ['a', 'b'] 0 c
 ```
 
-`min` and `max` raise `ValueError` on an empty iterable unless given `default=`.
+`sorted` on a dict sorts its keys. `min([])` would raise on an empty list, but `default=0` gives 0. `max("abc")` compares characters, and `"c"` is the largest.
 
 </details>
 
@@ -867,7 +871,7 @@ print([(k, len(list(g))) for k, g in groupby("aabbba")])
 [('a', 2), ('b', 3), ('a', 1)]
 ```
 
-`groupby` only groups adjacent items. Sort first to group all equal items.
+`groupby` starts a new group whenever the value changes, so the a's at the start and the end are separate groups. Sort first to group all equal items together.
 
 </details>
 
@@ -887,7 +891,7 @@ print(list(accumulate([3, 1, 2], max)))
 [3, 3, 3]
 ```
 
-Running totals, or a running result of any two-argument function.
+`accumulate` gives running totals: 1, then 1 + 2, then 1 + 2 + 3. With `max`, it gives the running maximum, which stays 3 after the first item.
 
 </details>
 
@@ -907,7 +911,7 @@ print(list(islice(count(5), 3)))
 [5, 6, 7]
 ```
 
-`count` never ends; `islice` takes a slice of any iterator.
+`pairwise` gives each item with the next one. `chain` joins iterables end to end. `count(5)` counts up from 5 forever, and `islice` takes just its first 3 items.
 
 </details>
 
@@ -929,6 +933,8 @@ print(list(product("ab", repeat=2)))
 [('a', 'a'), ('a', 'b'), ('b', 'a'), ('b', 'b')]
 ```
 
+`combinations` picks 2 without caring about order, so it has ab but not ba. `permutations` counts every order of 3 items: 3 × 2 × 1 = 6. `product(repeat=2)` allows repeats and order: all 2 × 2 = 4 pairs.
+
 </details>
 
 **48.** What does this print?
@@ -949,7 +955,7 @@ print(fib(80), fib.cache_info().currsize)
 23416728348467685 81
 ```
 
-Arguments must be hashable. `lru_cache(maxsize=...)` bounds the memory.
+`@cache` stores each `fib(n)` the first time it's computed, so the recursion runs once per n: 81 entries, for 0 to 80. Without it, `fib(80)` would take billions of calls. Arguments must be hashable.
 
 </details>
 
@@ -968,6 +974,8 @@ print(partial(int, base=2)("101"))
 24
 5
 ```
+
+`reduce` folds the list with the function: ((1 × 2) × 3) × 4 = 24. `partial` fixes `base=2`, so the new function reads `"101"` as binary: 5.
 
 </details>
 
@@ -992,7 +1000,7 @@ print(Point(1), Point(1) == Point(1, 0))
 Point(x=1, y=0) True
 ```
 
-A dataclass writes `__init__`, `__repr__` and `__eq__` for you.
+`y` defaults to 0, so `Point(1)` is `Point(x=1, y=0)`. The generated `__eq__` compares the fields, so the two points are equal. A dataclass writes `__init__`, `__repr__` and `__eq__` for you.
 
 </details>
 
@@ -1012,7 +1020,7 @@ class Box:
 ValueError: mutable default <class 'list'> for field items is not allowed: use default_factory
 ```
 
-Write `items: list = field(default_factory=list)` so each instance gets its own list.
+A list default would be shared by every instance, so dataclasses refuse it when the class is defined. `field(default_factory=list)` creates a new list for each instance.
 
 </details>
 
@@ -1035,7 +1043,7 @@ print(sorted([Version(1, 2), Version(1, 0), Version(0, 9)]))
 [Version(major=0, minor=9), Version(major=1, minor=0), Version(major=1, minor=2)]
 ```
 
-`order=True` compares fields in order, like a tuple.
+`order=True` compares instances like tuples of their fields: `major` first, then `minor`. So (0, 9) comes before (1, 0), which comes before (1, 2).
 
 </details>
 
@@ -1060,7 +1068,7 @@ v
 dataclasses.FrozenInstanceError: cannot assign to field 'a'
 ```
 
-Frozen dataclasses are hashable, so they can be dict keys.
+`frozen=True` makes instances immutable, so they can be hashed safely. `Key(1)` equals `k` and hashes the same, so it finds the dict entry. Assigning to a field raises.
 
 </details>
 
@@ -1084,7 +1092,7 @@ State.TODO TODO 2
 State.DONE False
 ```
 
-Look up by name with `State["DONE"]`, by value with `State(2)`. A plain `Enum` member never equals a string; `StrEnum` members do.
+A member prints as `State.TODO`; its `.name` is `"TODO"`, and `auto()` numbers from 1, so `DONE.value` is 2. `State["DONE"]` looks a member up by name. A plain `Enum` member never equals a string; `StrEnum` members do.
 
 </details>
 
@@ -1106,7 +1114,7 @@ print(A(1) == A(1))
 False
 ```
 
-Without `__eq__`, `==` falls back to identity.
+Without `__eq__`, `==` falls back to `is`, and these are two different objects. A dataclass would compare the fields instead.
 
 </details>
 
@@ -1126,7 +1134,7 @@ print({A()})
 TypeError: unhashable type: 'A'
 ```
 
-Defining `__eq__` without `__hash__` makes instances unhashable.
+Defining `__eq__` sets `__hash__` to `None`, because the default hash, based on identity, would no longer agree with your `==`. A set needs hashes, so this raises.
 
 </details>
 
@@ -1149,7 +1157,7 @@ print(A(), [A()], f"{A()!r}")
 an A [A()] A()
 ```
 
-`print` uses `__str__`; containers show their items with `__repr__`.
+`print(A())` uses `__str__`. A list shows its items with `__repr__`, and `!r` in an f-string asks for `__repr__` explicitly.
 
 </details>
 
@@ -1172,7 +1180,7 @@ finally
 try
 ```
 
-`finally` runs on the way out, even after `return`.
+The return value is ready, but `finally` runs on the way out, so `finally` prints first. Then `print` gets the returned `"try"`.
 
 </details>
 
@@ -1194,7 +1202,7 @@ except KeyError as e:
 NotFound 'x'
 ```
 
-`except` catches subclasses. And a `KeyError`'s message prints with quotes.
+`except KeyError` catches subclasses, so it catches `NotFound`. Printing a `KeyError` shows its argument in quotes, because its message is the repr of the missing key.
 
 </details>
 
@@ -1215,7 +1223,7 @@ else:
 invalid literal for int() with base 10: 'x'
 ```
 
-`else` runs only when the `try` block raised nothing.
+`int("x")` raises, so the `except` block prints the error's message, and `else` is skipped. `else` runs only when the `try` block raised nothing.
 
 </details>
 
@@ -1238,7 +1246,7 @@ print(add(2))
 [1, 2]
 ```
 
-Defaults are evaluated once, when the function is defined. Use `acc=None`, then `if acc is None: acc = []`.
+The default list is created once, when `def` runs, and every call without `acc` reuses it. The first call left 1 in it. Use `acc=None`, then `if acc is None: acc = []`.
 
 </details>
 
@@ -1257,7 +1265,7 @@ for k in d:
 RuntimeError: dictionary changed size during iteration
 ```
 
-Loop over a copy instead: `for k in list(d):`.
+A dict can't change size while it's being iterated, so Python stops with `RuntimeError`. Loop over a copy of the keys instead: `for k in list(d):`.
 
 </details>
 
@@ -1277,7 +1285,7 @@ print(x)
 [1, 2, 3]
 ```
 
-Removing shifts the next item into the current index, so the loop skips it. Build a new list: `[v for v in x if v != 2]`.
+When the first 2 is removed, the second 2 moves into its index, and the loop moves on past it, so one 2 survives. Build a new list instead: `[v for v in x if v != 2]`.
 
 </details>
 
@@ -1293,7 +1301,7 @@ print(-7 // 2, -7 % 2, int(-7 / 2), divmod(7, -2))
 -4 1 -3 (-4, -1)
 ```
 
-`//` rounds down, toward minus infinity, and `%` takes the sign of the divisor. `int()` truncates toward zero.
+`//` rounds down, toward minus infinity, so −7 // 2 is −4, and `%` gives 1, since −4 × 2 + 1 = −7. `int(-3.5)` truncates toward zero: −3. `divmod(7, -2)` also rounds down, to −4, leaving −1.
 
 </details>
 
@@ -1313,7 +1321,7 @@ print(a)
 [1, [2, 3]]
 ```
 
-A shallow copy is a new outer list holding the same inner objects.
+`copy()` makes a new outer list holding the same inner objects. Setting `b[0]` changes only `b`, but `b[1]` and `a[1]` are the same list, so the append shows in `a`.
 
 </details>
 
@@ -1329,7 +1337,7 @@ print(0.1 + 0.2 == 0.3, round(2.5), round(3.5))
 False 2 4
 ```
 
-Floats are binary approximations; compare with `math.isclose`. `round` rounds halves to the even number.
+0.1 and 0.2 have no exact binary form, and their sum is 0.30000000000000004. `round` sends halves to the even neighbor: 2.5 to 2, 3.5 to 4. Compare floats with `math.isclose`.
 
 </details>
 
@@ -1345,7 +1353,7 @@ print(1 == 1.0, True + True, bool("False"), bool([]))
 True 2 True False
 ```
 
-`bool` is a subclass of `int`. Any non-empty string is truthy.
+`1 == 1.0` compares values. `bool` is a subclass of `int`, so `True + True` is 2. Any non-empty string is truthy, even `"False"`; an empty list is falsy.
 
 </details>
 
@@ -1365,7 +1373,7 @@ print([p for p in "/a//b/".split("/") if p])
 ['a', 'b']
 ```
 
-A leading, trailing or doubled `/` gives empty parts; filter them out.
+Splitting `"/a//b/"` on `/` cuts before `a`, between the two slashes and after `b`, leaving empty strings in those places. Filter them out before walking a path.
 
 </details>
 
@@ -1393,6 +1401,8 @@ It prints:
 /a/c /x
 ```
 
+Empty parts and `.` change nothing, `..` pops the last name (but never past the root), and any other name is pushed. So the results are `/a/c` and `/x`.
+
 </details>
 
 **70.** What does this print?
@@ -1411,7 +1421,7 @@ print(posixpath.join("/a", "b"), posixpath.join("/a", "/b"))
 /a/b /b
 ```
 
-Joining an absolute path throws away everything before it. Use `posixpath` for `/` paths on any OS.
+`normpath` resolves `.` and `..` as text, without looking at a disk. `join` adds a separator, but when a later part is absolute, it throws away everything before it. Use `posixpath` for `/` paths on any OS.
 
 </details>
 
@@ -1429,7 +1439,7 @@ print(shlex.split('touch "my file.txt" -p'))
 ['touch', 'my file.txt', '-p']
 ```
 
-`shlex.split` respects quotes; `str.split` doesn't.
+`shlex.split` follows shell rules, so the quoted `"my file.txt"` stays one argument, without its quotes. `str.split` would cut it at the space.
 
 </details>
 
@@ -1445,7 +1455,7 @@ print("12".isdigit(), "-3".isdigit(), int(" 7 "), int("0x1f", 16))
 True False 7 31
 ```
 
-`isdigit` is False for a sign. `int()` ignores surrounding whitespace.
+`isdigit` checks for digit characters only, so the minus sign makes it False. `int()` ignores surrounding whitespace, and base 16 accepts the `0x` prefix: `0x1f` is 31.
 
 </details>
 
@@ -1475,7 +1485,7 @@ It prints:
 made /a | unknown command: rm
 ```
 
-A dict from names to functions works the same way, and makes the allowed commands explicit.
+`getattr(self, name, None)` finds the method with the command's name, or `None` for an unknown command, which becomes an error message. A dict from names to functions works the same way, and makes the allowed commands explicit.
 
 </details>
 
@@ -1506,7 +1516,7 @@ a -> b
 ?
 ```
 
-`match` on a list checks its length and binds the parts.
+Each `case` matches the list's shape: `["ls"]` only a one-item list, `["ls", path]` exactly two items, binding the second. `"cp a"` has two items, so it misses `["cp", src, dst]` and falls through to `_`.
 
 </details>
 
@@ -1555,7 +1565,7 @@ It prints:
 4000
 ```
 
-`with lock:` releases the lock even if the block raises.
+Four threads each add 1,000. The lock makes each read, add and write happen as one step, so the total is exactly 4,000. `with lock:` releases the lock even if the block raises.
 
 </details>
 
@@ -1580,7 +1590,7 @@ print(sorted(out))
 [0, 1, 2]
 ```
 
-`start` runs the thread; `join` waits for it to finish. Without the joins, `out` might not be full yet. `list.append` itself is safe across threads.
+Each thread appends its number, and the `join`s wait until all three are done before printing. The threads may finish in any order, which is why the result is sorted. `list.append` itself is safe across threads.
 
 </details>
 
@@ -1602,7 +1612,7 @@ with ThreadPoolExecutor(max_workers=4) as ex:
 1024
 ```
 
-`map` returns results in input order. `result()` waits, and re-raises any exception from the task.
+`map` returns results in input order, whatever order the threads finish in. `submit` returns a future at once; `result()` waits for it, and re-raises any exception from the task.
 
 </details>
 
@@ -1643,7 +1653,7 @@ got 0
 got 1
 ```
 
-`Queue` does its own locking. `get` blocks until an item arrives, so a sentinel value tells the consumer to stop.
+The consumer blocks on `get` until an item arrives, prints it, and stops when it gets the `None` sentinel. `Queue` does its own locking, so neither side needs a lock.
 
 </details>
 
@@ -1680,7 +1690,7 @@ d[[1]] = "a"
 TypeError: unhashable type: 'list'
 ```
 
-A list can change after it's inserted, and its hash would change with it, so the dict could never find it again. Use a tuple.
+A dict finds a key by its hash. A list can change after it's inserted, and its hash would change with it, so lists aren't hashable at all. Use a tuple as the key.
 
 </details>
 
@@ -1696,7 +1706,7 @@ print({1: "a", 1.0: "b", True: "c"})
 {1: 'c'}
 ```
 
-`1`, `1.0` and `True` are equal and hash the same, so they're one key. The first key object stays; the last value wins.
+`1`, `1.0` and `True` are equal and hash the same, so they're one key. The first key object, `1`, stays; each later assignment replaces the value, so the last one, `"c"`, wins.
 
 </details>
 
@@ -1714,7 +1724,7 @@ True
 TypeError: unhashable type: 'list'
 ```
 
-A tuple is hashable only if everything in it is.
+Equal tuples hash the same. A tuple's hash combines the hashes of its items, so a list inside makes the whole tuple unhashable.
 
 </details>
 
@@ -1791,7 +1801,7 @@ print(list(g), list(g))
 [0, 1, 4] []
 ```
 
-A generator runs once. After that it's exhausted, and stays empty.
+The first `list(g)` runs the generator to the end. A generator can't restart, so the second `list(g)` gets nothing.
 
 </details>
 
@@ -1816,7 +1826,7 @@ start
 1
 ```
 
-Calling a generator function runs nothing. Each `next` runs up to the next `yield`; `"end"` would print on the following `next`.
+Calling `gen()` only creates the generator, so `made` prints first. `next(g)` runs the body up to the first `yield`, printing `start` and returning 1. `end` would print on the next `next`.
 
 </details>
 
@@ -1835,7 +1845,7 @@ next(it)
 StopIteration
 ```
 
-A `for` loop catches `StopIteration` for you. `next(it, None)` returns a default instead.
+Two `next` calls use up both items, and the third finds nothing left, so it raises `StopIteration`. A `for` loop catches it for you; `next(it, None)` returns a default instead.
 
 </details>
 
@@ -1855,7 +1865,7 @@ print(list(f()))
 [0, 1, 9]
 ```
 
-`yield from` hands over every item of another iterable.
+`yield from range(2)` yields 0 and 1, one at a time, and then the function continues to `yield 9`.
 
 </details>
 
@@ -1882,7 +1892,7 @@ print(len(r), 5 in r)
 1000000000000 True
 ```
 
-`zip` stops at the shortest input. A `range` is lazy: it stores start, stop and step, and `in` is arithmetic.
+`zip` stops at the shortest input, so the 3 is dropped. A `range` stores only its start, stop and step, so a trillion-item range costs nothing, and `in` is a quick calculation.
 
 </details>
 
@@ -1901,7 +1911,7 @@ print([f() for f in fs])
 [2, 2, 2]
 ```
 
-Closures look up `i` when called, not when created, and by then it's 2. Capture the current value: `lambda i=i: i`.
+Each lambda looks up `i` when it's called, not when it was created, and by then the loop has finished with `i` at 2. Capture the current value as a default: `lambda i=i: i`.
 
 </details>
 
@@ -1923,7 +1933,7 @@ f()
 UnboundLocalError: cannot access local variable 'x' where it is not associated with a value
 ```
 
-Assigning to `x` anywhere in a function makes `x` local for the whole function, even before the assignment.
+Because `f` assigns to `x`, Python treats `x` as local for the whole function, so `print(x)` reads a local that has no value yet. Add `global x` if you mean the module's `x`.
 
 </details>
 
@@ -1949,7 +1959,7 @@ print(c())
 2
 ```
 
-`nonlocal` lets an inner function rebind a variable of the enclosing function; each `counter()` gets its own `n`.
+`nonlocal n` lets `inc` change the `n` of the `counter()` call that created it, and that `n` lives on between calls. So the two calls to `c()` return 1, then 2.
 
 </details>
 
@@ -1975,7 +1985,7 @@ print(x)
 outer
 ```
 
-A comprehension has its own scope, so its loop variable doesn't leak.
+A comprehension runs in its own scope, so its loop variable `x` doesn't overwrite the outer `x`.
 
 </details>
 
@@ -2017,7 +2027,7 @@ calling area
 6 area
 ```
 
-Without `functools.wraps`, `area.__name__` would be `"wrapper"`.
+The decorator's `wrapper` replaces `area`: it prints, then calls the original. `functools.wraps` copies the original's name and docstring onto it; without it, `area.__name__` would be `"wrapper"`.
 
 </details>
 
@@ -2045,7 +2055,7 @@ b
 a
 ```
 
-Decorators apply bottom up: `g = a(b(g))`. And they run at definition time, before `g` is ever called.
+Decorators apply bottom up, `g = a(b(g))`, so `b` runs first. Both print when `g` is defined, before it's ever called.
 
 </details>
 
@@ -2087,7 +2097,7 @@ It prints:
 ok 3
 ```
 
-A decorator with arguments is a function that returns a decorator: three levels.
+`retry(times=3)` returns the decorator, which wraps `flaky`. The wrapper catches the first two failures and returns on the third try, so `calls` reaches 3. A decorator with arguments is a function that returns a decorator: three levels.
 
 </details>
 
@@ -2117,7 +2127,7 @@ v
 exit
 ```
 
-`as` binds what `__enter__` returns, not the manager itself.
+`with` calls `__enter__` and binds what it returns, `"v"`, to the `as` name. The block prints it, and leaving the block calls `__exit__`.
 
 </details>
 
@@ -2142,7 +2152,7 @@ print("after")
 after
 ```
 
-`__exit__` returning True swallows the exception.
+An exception in the block is passed to `__exit__`, and returning `True` tells Python it's handled, so it's swallowed and the code goes on.
 
 </details>
 
@@ -2172,7 +2182,7 @@ exit 2
 exit 1
 ```
 
-Several managers exit in reverse order, like nested `with` blocks.
+`with A(1), A(2)` is the same as nesting `A(2)` inside `A(1)`: they're entered in order and exited in reverse.
 
 </details>
 
@@ -2203,7 +2213,7 @@ It prints:
 sleep: 13 ms
 ```
 
-Code before `yield` is `__enter__`, code after is `__exit__`. The `finally` makes it run even if the block raises. The time printed varies from run to run.
+Code before `yield` runs on entering the block, and code after it runs on leaving. The `finally` makes the timing print even if the block raises. The time printed varies from run to run.
 
 </details>
 
@@ -2224,7 +2234,7 @@ print("ok")
 ok
 ```
 
-The rest of the block is skipped once the exception is raised.
+`{}["x"]` raises `KeyError`, which skips the rest of the block. `suppress` swallows it at the end of the `with`, so `ok` prints.
 
 </details>
 
@@ -2251,7 +2261,7 @@ print(D().f(), [k.__name__ for k in D.__mro__])
 DBCA ['D', 'B', 'C', 'A', 'object']
 ```
 
-`super()` means the next class in the method resolution order, not the parent: B's `super()` is C here.
+`D.__mro__` lists the order Python searches: D, B, C, A. Each `super()` moves to the next class in that list, so B's `super()` is C, not A, and the strings join up as DBCA.
 
 </details>
 
@@ -2278,7 +2288,7 @@ t.c = 5
 AttributeError: property 'c' of 'Temp' object has no setter
 ```
 
-A property without a setter is read-only. Add one with `@c.setter`.
+Reading `t.c` calls the getter and returns 0. The property has no setter, so assigning to it raises `AttributeError`. Add one with `@c.setter`.
 
 </details>
 
@@ -2299,7 +2309,7 @@ p.y = 2
 AttributeError: 'P' object has no attribute 'y' and no __dict__ for setting new attributes
 ```
 
-`__slots__` replaces the per-instance `__dict__` with fixed fields: less memory, no new attributes.
+`__slots__` gives instances fixed fields instead of a `__dict__`. `x` is a slot, so setting it works; `y` isn't, and there's nowhere to put it.
 
 </details>
 
@@ -2320,7 +2330,7 @@ print(b.items)
 [1]
 ```
 
-A class attribute is shared by every instance. Create per-instance state in `__init__`.
+`items` belongs to the class, so `a.items` and `b.items` are the same list. Create lists for each instance in `__init__`.
 
 </details>
 
@@ -2344,7 +2354,7 @@ print(type(Square.make()).__name__)
 Square
 ```
 
-A classmethod receives the class it was called on, so it builds subclasses correctly.
+Called on `Square`, the classmethod receives `Square` as `cls`, so `cls()` builds a `Square`, not a `Shape`.
 
 </details>
 
@@ -2376,7 +2386,7 @@ print(a, t)
 [1, 2] (1,)
 ```
 
-`+=` changes a list in place, but builds a new tuple, because tuples are immutable.
+For a list, `+=` changes the list in place, and `a` and `b` are the same list. A tuple can't change, so `+=` builds a new tuple and rebinds only `u`.
 
 </details>
 
@@ -2398,7 +2408,7 @@ print(x)
 [1]
 ```
 
-The function gets a reference to the same list. Appending changes it; rebinding `lst` only changes the local name.
+`lst` and `x` start as the same list, so the append shows in `x`. `lst = [9]` then points the local name at a new list, which `x` never sees.
 
 </details>
 
@@ -2414,7 +2424,7 @@ print([] == [], [] is [], None is None)
 True False True
 ```
 
-`==` compares values; `is` compares identity. Use `is` only for singletons like `None`.
+Two empty lists are equal in value but are separate objects, so `==` is True and `is` is False. There's only one `None`, so `is` is True.
 
 </details>
 
@@ -2435,7 +2445,7 @@ print(a)
 [[1]]
 ```
 
-`deepcopy` copies nested objects too.
+`deepcopy` copies the inner list too, so appending to `b[0]` leaves `a` alone.
 
 </details>
 
@@ -2486,7 +2496,7 @@ print(asyncio.run(main()))
 [1, 2]
 ```
 
-`gather` runs them concurrently and returns results in argument order, not finishing order.
+`gather` runs both at once. `work(2, 0.01)` finishes first, but results come back in argument order: `[1, 2]`. The whole thing takes about 0.02 s, not 0.03 s.
 
 </details>
 
@@ -2505,7 +2515,7 @@ print(type(f()).__name__)
 coroutine
 ```
 
-Calling an `async def` function only creates a coroutine; it runs when awaited. Python warns that this one was never awaited.
+Calling an `async def` function doesn't run its body; it creates a coroutine object, which runs only when awaited. Python warns that this one was never awaited.
 
 </details>
 
