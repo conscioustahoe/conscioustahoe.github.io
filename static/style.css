@@ -275,8 +275,9 @@ svg.fig .elab { fill: var(--muted); font-size: 11px; font-style: italic; }
 }
 
 /* Flashcards: an answer hidden behind a button */
+.article__body details.next { margin: 0 0 1.6em; }
 .article__body details.answer { margin: -0.2em 0 2.2em; }
-.article__body details.answer > summary {
+.article__body :is(details.answer, details.next) > summary {
   display: inline-block;
   list-style: none;
   cursor: pointer;
@@ -287,10 +288,10 @@ svg.fig .elab { fill: var(--muted); font-size: 11px; font-style: italic; }
   border-radius: 4px;
   padding: 3px 10px;
 }
-.article__body details.answer > summary::-webkit-details-marker { display: none; }
-.article__body details.answer > summary:hover { border-color: var(--accent); }
-.article__body details.answer .hide { display: none; }
-.article__body details.answer[open] .show { display: none; }
-.article__body details.answer[open] .hide { display: inline; }
-.article__body details.answer[open] > summary { margin-bottom: 1em; }
-.article__body details.answer pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+.article__body :is(details.answer, details.next) > summary::-webkit-details-marker { display: none; }
+.article__body :is(details.answer, details.next) > summary:hover { border-color: var(--accent); }
+.article__body :is(details.answer, details.next) > summary > .hide { display: none; }
+.article__body :is(details.answer, details.next)[open] > summary > .show { display: none; }
+.article__body :is(details.answer, details.next)[open] > summary > .hide { display: inline; }
+.article__body :is(details.answer, details.next)[open] > summary { margin-bottom: 1em; }
+.article__body :is(details.answer, details.next) pre { white-space: pre-wrap; overflow-wrap: anywhere; }
